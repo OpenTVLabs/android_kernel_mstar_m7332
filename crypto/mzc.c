@@ -30,7 +30,7 @@ static int MZC_init(struct crypto_tfm *tfm)
 
 static void *MZC_alloc_ctx(struct crypto_scomp *tfm)
 {
-	;
+	return NULL;
 }
 
 static void MZC_free_ctx(struct crypto_scomp *tfm, void *ctx)

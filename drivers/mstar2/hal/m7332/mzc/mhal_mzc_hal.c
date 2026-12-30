@@ -737,38 +737,30 @@ int mhal_ldec_single_done(void)
 }
 
 
+/* Suspend waits for both engines before saving either; keep the HAL ABI. */
 void mhal_ldec_state_save(int wait)
 {
-	if (wait)
-	{
-		while(((LZC_REG_READ(RO_LDEC_OUT_INQ_LV1) >> 8) & 0x1f) == 0)
-		{
-			;
-		}
-	}
+	if (mhal_ldec_state_check() != 1)
+		return;
 	ldec_cmdq_info = LZC_REG_READ(LDEC_OUTQ_INFO);
 	ldec_output_level = 1;
-
 }
 
 void mhal_lenc_state_save(int wait)
 {
-	if (wait)
-	{
-		while(((LZC_REG_READ(RO_LENC_OUT_INQ_LV1) >> 8) & 0x1f) == 0)
-		{
-			;
-		}
-	}
+	if (mhal_lenc_state_check() != 1)
+		return;
 	lenc_cmdq_info = LZC_REG_READ_32(LENC_OUTQ_INFO_LO);
 	lenc_output_level = 1;
 }
 
 int mhal_lenc_state_check(void)
 {
-	if (((LZC_REG_READ(RO_LENC_OUT_INQ_LV1) >> 8) & 0x1f) != 0)
+	u16 level = LZC_REG_READ(RO_LENC_OUT_INQ_LV1);
+
+	if ((level >> 8) & 0x1f)
 		return 1;
-	if (((LZC_REG_READ(RO_LENC_OUT_INQ_LV1)) & 0x1f) != 0)
+	if (level & 0x1f)
 		return 2;
 	else
 		return 0;
@@ -777,9 +769,11 @@ int mhal_lenc_state_check(void)
 
 int mhal_ldec_state_check(void)
 {
-	if (((LZC_REG_READ(RO_LDEC_OUT_INQ_LV1) >> 8) & 0x1f) != 0)
+	u16 level = LZC_REG_READ(RO_LDEC_OUT_INQ_LV1);
+
+	if ((level >> 8) & 0x1f)
 		return 1;
-	if (((LZC_REG_READ(RO_LDEC_OUT_INQ_LV1)) & 0x1f) != 0)
+	if (level & 0x1f)
 		return 2;
 	else
 		return 0;

@@ -58,6 +58,7 @@
 #include <linux/sched.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
+#include <linux/ktime.h>
 #ifdef CONFIG_ARM
 #include <asm/fixmap.h>
 #include <mm/mm.h>
@@ -756,17 +757,67 @@ int MDrv_lenc_hybrid_single_run(unsigned long in_addr, unsigned long out_addr, u
 
 
 
+#if defined(CONFIG_MSTAR_M7332) && !defined(CONFIG_MP_MZCCMDQ_HW_INTERRUPT_MODE)
+static int mzc_suspend_lock(spinlock_t *lock, ktime_t deadline)
+{
+	while (!spin_trylock(lock)) {
+		if (ktime_after(ktime_get(), deadline))
+			return -ETIMEDOUT;
+		cpu_relax();
+	}
+	return 0;
+}
+#endif
+
 static s32 mstar_mzc_suspend(struct platform_device *pDev_st, pm_message_t state)
 {
- #ifdef CONFIG_MP_MZCCMDQ_HW_INTERRUPT_MODE
-    ktime_t start_time = ktime_get();
+#if defined(CONFIG_MP_MZCCMDQ_HW_INTERRUPT_MODE) || defined(CONFIG_MSTAR_M7332)
+	ktime_t deadline = ktime_add_ns(ktime_get(), NSEC_PER_MSEC);
+#endif
+#ifdef CONFIG_MP_MZCCMDQ_HW_INTERRUPT_MODE
     while(MDrv_ldec_state_check() == 2 || MDrv_lenc_state_check() == 2)
     {
-        if (ktime_to_ns((ktime_sub(ktime_get(),start_time))) > 1000000) {
+        if (ktime_after(ktime_get(), deadline)) {
              printk(KERN_ALERT" time-out !!lenc %d   ldec %d \n",MDrv_lenc_state_check(),MDrv_ldec_state_check());
-             BUG_ON(1);
+             return -ETIMEDOUT;
         }
+        cpu_relax();
     }
+#elif defined(CONFIG_MSTAR_M7332)
+	int ldec_state, lenc_state, ret;
+
+	/* Polling requests own their output queue until cmdq_done consumes it. */
+	ret = mzc_suspend_lock(&empty_dev.r_lock, deadline);
+	if (ret)
+		return ret;
+	ret = mzc_suspend_lock(&empty_dev.w_lock, deadline);
+	if (ret)
+		goto unlock_read;
+
+	/* Neither output queue may be popped if the other engine times out. */
+	ldec_state = MDrv_ldec_state_check();
+	lenc_state = MDrv_lenc_state_check();
+	while (ldec_state == 2 || lenc_state == 2) {
+		if (ktime_after(ktime_get(), deadline)) {
+			ret = -ETIMEDOUT;
+			goto unlock_write;
+		}
+		cpu_relax();
+		if (ldec_state == 2 && MDrv_ldec_state_check() == 1)
+			ldec_state = 1;
+		if (lenc_state == 2 && MDrv_lenc_state_check() == 1)
+			lenc_state = 1;
+	}
+	if (ldec_state == 1)
+		MDrv_ldec_state_save(0);
+	if (lenc_state == 1)
+		MDrv_lenc_state_save(0);
+
+unlock_write:
+	spin_unlock(&empty_dev.w_lock);
+unlock_read:
+	spin_unlock(&empty_dev.r_lock);
+	return ret;
 #else
     int ldec_state, lenc_state;
     MDrv_ldec_state_check();

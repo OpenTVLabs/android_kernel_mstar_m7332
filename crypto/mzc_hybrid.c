@@ -187,7 +187,7 @@ static int MZC_hybrid_scompress(struct crypto_scomp *tfm, const u8 *src,
 
 static void *MZC_hybrid_alloc_ctx(struct crypto_scomp *tfm)
 {
-	;
+	return NULL;
 }
 
 static void MZC_hybrid_free_ctx(struct crypto_scomp *tfm, void *ctx)
