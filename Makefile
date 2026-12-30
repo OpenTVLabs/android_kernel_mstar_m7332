@@ -1716,7 +1716,7 @@ clean: $(clean-dirs)
 		-o -name '*.gcno' \
 		-o -name '*.*.symversions' \) -type f -print | xargs rm -f
 # Mstar patches
-	$(Q)$(MAKE) -C ./drivers/mstar2 clean
+	$(Q)if [ -f ./drivers/mstar2/Makefile ]; then $(MAKE) -C ./drivers/mstar2 clean; fi
 
 # Generate tags for editors
 # ---------------------------------------------------------------------------
