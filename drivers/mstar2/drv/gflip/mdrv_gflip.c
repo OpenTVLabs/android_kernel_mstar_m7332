@@ -390,18 +390,37 @@ static long gflip_wait_for_space(MS_U32 gop, MS_U32 gwin, MS_U32 limit)
                               msecs_to_jiffies(FLIP_WAITQ_ONESHOT_TIMEOUT));
 }
 
-#ifndef CONFIG_MSTAR_NEW_FLIP_FUNCTION_ENABLE
-static void _MDrv_GFLIP_ResetFlipInfoPtr(MS_U32 u32GopIdx)
+static void gflip_discard_from_window(MS_U32 owner, MS_U32 gwin, MS_U32 gop)
 {
-    MS_U16 u16Idx;
+#ifdef CONFIG_MSTAR_NEW_FLIP_FUNCTION_ENABLE
+    struct gflip_queue_payload *ring = gflip_payload[owner][gwin];
+    volatile GFLIP_INFO *info = _GFlipInfo[owner][gwin];
+    MS_U32 dst = _u32GFlipInfoReadPtr[owner][gwin];
+    MS_U32 slot;
 
-    for(u16Idx=0; u16Idx<MAX_GOP_GWIN; u16Idx++)
-    {
-        _u32GFlipInfoReadPtr[u32GopIdx][u16Idx] = 0;
-        _u32GFlipInfoWritePtr[u32GopIdx][u16Idx] = 0;
+    for (slot = dst; slot != _u32GFlipInfoWritePtr[owner][gwin];
+         slot = (slot + 1) % MAX_FLIP_ADDR_FIFO) {
+        if (ring[slot].gop_mask & BIT(gop)) {
+            list_del(&ring[slot].order);
+            continue;
+        }
+
+        /* Close holes in the owner FIFO without reordering the global list. */
+        if (dst != slot) {
+            info[dst] = info[slot];
+            ring[dst] = ring[slot];
+            list_replace_init(&ring[slot].order, &ring[dst].order);
+        }
+        dst = (dst + 1) % MAX_FLIP_ADDR_FIFO;
     }
-}
+    if (owner != gop) {
+        _u32GFlipInfoWritePtr[owner][gwin] = dst;
+        return;
+    }
 #endif
+    _u32GFlipInfoReadPtr[owner][gwin] = 0;
+    _u32GFlipInfoWritePtr[owner][gwin] = 0;
+}
 
 MS_BOOL _MDrv_GFLIP_Mutex_Lock(MS_U32 u32GopIdx, MS_BOOL bLock)
 {
@@ -554,18 +573,41 @@ MS_U32 MDrv_GFLIP_Del_Timer(void)
 //-------------------------------------------------------------------------------------------------
 MS_BOOL MDrv_GFLIP_Init(MS_U32 u32GopIdx)
 {
-    if (u32GopIdx >= MAX_GOP_SUPPORT ||
-        !_MDrv_GFLIP_Mutex_Lock(u32GopIdx, TRUE))
+    MS_U32 first = u32GopIdx, last = u32GopIdx;
+    MS_U32 owner, gwin, locked;
+    MS_BOOL ret = FALSE;
+#ifdef CONFIG_MSTAR_NEW_FLIP_FUNCTION_ENABLE
+    unsigned long flags;
+#endif
+
+    if (u32GopIdx >= MAX_GOP_SUPPORT)
         return FALSE;
 
-#ifndef CONFIG_MSTAR_NEW_FLIP_FUNCTION_ENABLE
-    _MDrv_GFLIP_ResetFlipInfoPtr(u32GopIdx);
+#if defined(CONFIG_MSTAR_NEW_FLIP_FUNCTION_ENABLE) && defined(GFLIP_MULTI_FLIP)
+    /* Any GOP can own a batch. Producers reserve write slots before the spinlock. */
+    first = 0;
+    last = MAX_GOP_SUPPORT - 1;
 #endif
-    //enable interrupt:
-    MHal_GFLIP_IntEnable(u32GopIdx,TRUE);
-    _MDrv_GFLIP_Mutex_Lock(u32GopIdx, FALSE);
+    for (locked = first; locked <= last; locked++)
+        if (!_MDrv_GFLIP_Mutex_Lock(locked, TRUE))
+            goto unlock;
 
-    return TRUE;
+#ifdef CONFIG_MSTAR_NEW_FLIP_FUNCTION_ENABLE
+    spin_lock_irqsave(&spinlock_gflip, flags);
+#endif
+    for (owner = first; owner <= last; owner++)
+        for (gwin = 0; gwin < MAX_GOP_GWIN; gwin++)
+            gflip_discard_from_window(owner, gwin, u32GopIdx);
+#ifdef CONFIG_MSTAR_NEW_FLIP_FUNCTION_ENABLE
+    spin_unlock_irqrestore(&spinlock_gflip, flags);
+#endif
+    MHal_GFLIP_IntEnable(u32GopIdx,TRUE);
+    ret = TRUE;
+
+unlock:
+    while (locked > first)
+        _MDrv_GFLIP_Mutex_Lock(--locked, FALSE);
+    return ret;
 }
 
 //-------------------------------------------------------------------------------------------------
@@ -2361,21 +2403,15 @@ MS_BOOL _MDrv_GFLIP_ClearFlipQueue(MS_U32 u32GopIdx,MS_U32 u32GwinIdx)
 {
 #ifdef CONFIG_MSTAR_NEW_FLIP_FUNCTION_ENABLE
     unsigned long flags;
-    MS_U32 slot;
 #endif
     if (u32GopIdx >= MAX_GOP_SUPPORT || u32GwinIdx >= MAX_GOP_GWIN ||
         !_MDrv_GFLIP_Mutex_Lock(u32GopIdx, TRUE))
         return FALSE;
 #ifdef CONFIG_MSTAR_NEW_FLIP_FUNCTION_ENABLE
     spin_lock_irqsave(&spinlock_gflip, flags);
-    for (slot = _u32GFlipInfoReadPtr[u32GopIdx][u32GwinIdx];
-         slot != _u32GFlipInfoWritePtr[u32GopIdx][u32GwinIdx];
-         slot = (slot + 1) % MAX_FLIP_ADDR_FIFO)
-        list_del(&gflip_payload[u32GopIdx][u32GwinIdx][slot].order);
 #endif
     /* Discard software queue entries only; this does not stop scanout. */
-    _u32GFlipInfoWritePtr[u32GopIdx][u32GwinIdx] = 0;
-    _u32GFlipInfoReadPtr[u32GopIdx][u32GwinIdx] = 0;
+    gflip_discard_from_window(u32GopIdx, u32GwinIdx, u32GopIdx);
 #ifdef CONFIG_MSTAR_NEW_FLIP_FUNCTION_ENABLE
     spin_unlock_irqrestore(&spinlock_gflip, flags);
 #endif
