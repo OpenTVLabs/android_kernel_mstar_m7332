@@ -87,6 +87,7 @@
 #include <linux/proc_fs.h>
 #include <linux/swap.h>
 #include <linux/ptrace.h>
+#include <linux/bitmap.h>
 #include <linux/dma-contiguous.h>
 #include <linux/version.h>
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4,4,49)
@@ -112,6 +113,7 @@
 
 #if defined(CONFIG_MP_MMA_ENABLE)
 #include <mma_api.h>
+#include <mma_core.h>
 #endif
 
 #include <linux/profile.h>//profile_munmap need this header file
@@ -275,7 +277,7 @@ struct Lx_Layout lx_layout[KERN_CHUNK_NUM];
 
 static struct MIU_ProtectRanges glob_miu_kranges[KERN_CHUNK_NUM]; //record kernel protect ranges on 3 MIUs
 static DEFINE_MUTEX(heap_info_lock);
-static struct list_head heap_info_list; //record heap related info
+static LIST_HEAD(heap_info_list);
 static unsigned int *kernal_protect_client_id = NULL;
 static atomic_t kprotect_enabled = ATOMIC_INIT(1);
 
@@ -602,10 +604,6 @@ static inline struct heap_proc_info * find_heap_proc_info(unsigned int heap_id, 
 
 static void mark_cma_buffer_free(struct cma_buffer *buffer)
 {
-#ifdef CONFIG_MP_MMA_ENABLE
-    /* Merging free neighbors loses their individual authorization addresses. */
-    mma_physical_buffer_unauthorize(buffer->start_pa, true);
-#endif
     buffer->freed = 1;
     buffer->mapped = 0;
     buffer->cpu_addr = NULL;
@@ -1165,13 +1163,13 @@ static struct cma_buffer * SplitBuffer(unsigned long start_pa, unsigned long len
             buffer_node->start_pa = find->start_pa;	// buffer_noda specify the freed buffer
             buffer_node->length = length;
             buffer_node->page = find->page;
-			buffer_node->cpu_addr = find->cpu_addr;
             INIT_LIST_HEAD(&buffer_node->list);
 
             find->start_pa = buffer_node->start_pa + buffer_node->length;	// adjust the freed buffer
             find->length -= buffer_node->length;
             find->page = buffer_node->page + (buffer_node->length >> PAGE_SHIFT);
-			find->cpu_addr = buffer_node->cpu_addr + buffer_node->length;
+            if (find->mapped)
+                find->cpu_addr += length;
             list_add(&buffer_node->list, find->list.prev); //insert new node before find node (list_add(source, to))
 
             if(ops == CMA_ALLOC)
@@ -1197,7 +1195,6 @@ static struct cma_buffer * SplitBuffer(unsigned long start_pa, unsigned long len
         buffer_node->start_pa = find->start_pa + find->length;
         buffer_node->length = length;
         buffer_node->page = find->page + (find->length>>PAGE_SHIFT);
-		buffer_node->cpu_addr = find->cpu_addr + find->length;
         INIT_LIST_HEAD(&buffer_node->list);
         list_add(&buffer_node->list, &find->list); //insert new node after find node
 
@@ -1227,7 +1224,6 @@ static struct cma_buffer * SplitBuffer(unsigned long start_pa, unsigned long len
         buffer_node->start_pa = find->start_pa + find->length;
         buffer_node->length = length;
         buffer_node->page = find->page + (find->length >> PAGE_SHIFT);
-		buffer_node->cpu_addr = find->cpu_addr + find->length;
         INIT_LIST_HEAD(&buffer_node->list);
         list_add(&buffer_node->list, &find->list); //insert new node after find node
 
@@ -1236,7 +1232,10 @@ static struct cma_buffer * SplitBuffer(unsigned long start_pa, unsigned long len
         buffer_node1->start_pa = buffer_node->start_pa + buffer_node->length;
         buffer_node1->length = total_len - buffer_node->length - find->length;
         buffer_node1->page = buffer_node->page + (buffer_node->length >> PAGE_SHIFT);
-        buffer_node1->cpu_addr = buffer_node->cpu_addr + buffer_node->length;
+        buffer_node1->pid = find->pid;
+        buffer_node1->mapped = find->mapped;
+        if (find->mapped)
+            buffer_node1->cpu_addr = find->cpu_addr + find->length + length;
         INIT_LIST_HEAD(&buffer_node1->list);
         list_add(&buffer_node1->list, &buffer_node->list); //insert new node after find node
 
@@ -1259,6 +1258,58 @@ static struct cma_buffer * SplitBuffer(unsigned long start_pa, unsigned long len
 
     return buffer_node;
 }
+
+#ifdef CONFIG_MP_MMA_ENABLE
+/* Keep the allocation bitmap (or absence of a registered heap) stable
+ * through publication and the ION check. Only the heap lock spans the TEE
+ * call, so a pool free cannot race authorization on that heap.
+ */
+struct mutex *cma_pool_lock_for_authorize(u64 addr, u32 size, struct mutex **reservation_lock)
+{
+    struct cma_memory_info *heap;
+    struct cma_buffer *buffer;
+    struct cma *area;
+    u64 first, last, end;
+    unsigned long bit, limit;
+
+    if (!size || addr + size - 1 < addr)
+        return ERR_PTR(-EINVAL);
+    end = addr + size - 1;
+    first = addr >> PAGE_SHIFT;
+    last = end >> PAGE_SHIFT;
+    mutex_lock(&heap_info_lock);
+    list_for_each_entry(heap, &heap_info_list, list_node) {
+        area = heap->dev->cma_area;
+        if (last < area->base_pfn || first >= (u64)area->base_pfn + area->count)
+            continue;
+        mutex_unlock(&heap_info_lock);
+        if (first < area->base_pfn || last >= (u64)area->base_pfn + area->count)
+            return ERR_PTR(-EINVAL);
+
+        mutex_lock(&heap->lock);
+        list_for_each_entry(buffer, &heap->alloc_list.list_head, list) {
+            if (buffer->freed && end >= buffer->start_pa &&
+                addr < (u64)buffer->start_pa + buffer->length)
+                goto busy;
+        }
+        /* ION also allocates from this area outside the pool's list. */
+        bit = (first - area->base_pfn) >> area->order_per_bit;
+        limit = ((last - area->base_pfn) >> area->order_per_bit) + 1;
+        mutex_lock(&area->lock);
+        if (find_next_zero_bit(area->bitmap, limit, bit) != limit) {
+            mutex_unlock(&area->lock);
+            goto busy;
+        }
+        *reservation_lock = &area->lock;
+        return &heap->lock;
+    }
+    *reservation_lock = &heap_info_lock;
+    return NULL;
+busy:
+    mutex_unlock(&heap->lock);
+    return ERR_PTR(-EBUSY);
+}
+#endif
 
 //before call this API, lock heap info mutex firstly
 static struct cma_buffer * _alloc_from_freelist(struct cma_memory_info * heap_info, unsigned long start_pa,
@@ -1293,6 +1344,10 @@ size_t length, unsigned int flags)
     }
     else
     {
+#ifdef CONFIG_MP_MMA_ENABLE
+        if (mma_physical_buffer_in_use(start_pa, length))
+            return ERR_PTR(-EBUSY);
+#endif
         buffer_node = SplitBuffer(start_pa, length, find, heap_info, CMA_ALLOC);	// split the free buffer to "ready_to_be_allocated buffer" and "free_buffer"
     }
 
@@ -1844,6 +1899,10 @@ static int CMA_Pool_Alloc(unsigned int heap_id, unsigned long offset_in_heap, u6
     if(heap_info->alloc_list.freed_count > 0)
     {
 		buffer = _alloc_from_freelist(heap_info, start_pa, length, flags);
+        if (IS_ERR(buffer)) {
+            ret = PTR_ERR(buffer);
+            goto ALLOCAT_BUFF_FAIL;
+        }
     }
 
     //if not find in free list, get from cma heap directly
@@ -2125,6 +2184,17 @@ ALLOCAT_BUFF_FAIL:
 }
 
 //before call this API, lock heap info mutex firstly
+static bool release_cma_edge(struct cma_memory_info *heap_info, struct cma_buffer *buffer)
+{
+    if (!buffer->freed)
+        return false;
+#ifdef CONFIG_MP_MMA_ENABLE
+    if (mma_physical_buffer_in_use(buffer->start_pa, buffer->length))
+        return false;
+#endif
+    return !addKRange(heap_info, buffer);
+}
+
 static void free_buffer_list(struct cma_memory_info *heap_info, struct cma_buffer **release_buf_front , struct cma_buffer **release_buf_back)
 {
     struct cma_allocation_list *buffer_list = &heap_info->alloc_list;
@@ -2152,8 +2222,14 @@ static void free_buffer_list(struct cma_memory_info *heap_info, struct cma_buffe
 				next->length += buffer->length;
 				buffer_list->freed_count--;
 				kfree(buffer);
+				continue;
 			}
 		}
+#ifdef CONFIG_MP_MMA_ENABLE
+        /* Only a coalesced free run can cover a previously split authorization. */
+        if (buffer->freed)
+            mma_physical_buffer_release_range(buffer->start_pa, buffer->length);
+#endif
 	}
 
     /* case A: freed buffer locate at beginning of alloc list */
@@ -2165,7 +2241,7 @@ static void free_buffer_list(struct cma_memory_info *heap_info, struct cma_buffe
 
     front = list_entry(heap_info->alloc_list.list_head.next, struct cma_buffer, list);	// check if 1st buffer is free? we can only free 1st or last_one buffer because kernel protect limitation
     /* Keep free pages in the heap until they are protected for Linux. */
-    if (front->freed && !addKRange(heap_info, front))
+    if (release_cma_edge(heap_info, front))
     {
 		printk(CMA_DEBUG "\033[35mFunction = %s, Line = %d, free front\033[m\n", __PRETTY_FUNCTION__, __LINE__);
         list_del(&front->list);		// remove form list
@@ -2179,7 +2255,7 @@ static void free_buffer_list(struct cma_memory_info *heap_info, struct cma_buffe
         goto UPDATE_MIN_MAX;
 
     back = list_entry(heap_info->alloc_list.list_head.prev, struct cma_buffer, list);	// check if last_one buffer is free? we can only free 1st or last_one buffer because kernel protect limitation
-    if (back != front && back->freed && !addKRange(heap_info, back))
+    if (back != front && release_cma_edge(heap_info, back))
     {
 		printk(CMA_DEBUG "\033[35mFunction = %s, Line = %d, free back\033[m\n", __PRETTY_FUNCTION__, __LINE__);
         list_del(&back->list);
@@ -3938,7 +4014,12 @@ static int cma_pool_suspend(struct device *dev)
                     miu_index, krange->miuBlockIndex, krange->start_pa, krange->length);
         }
     }
+#ifdef CONFIG_MSTAR_M7332
+    if (!MDrv_MIU_Save())
+        return -ENOMEM;
+#else
     MDrv_MIU_Save();
+#endif
 #endif
     return 0;
 }
@@ -3960,7 +4041,12 @@ static int cma_pool_resume(struct device *dev)
                     krange->start_pa, krange->start_pa + krange->length, MIU_PROTECT_ENABLE);
         }
     }
+#ifdef CONFIG_MSTAR_M7332
+    if (!MDrv_MIU_Restore())
+        return -EIO;
+#else
     MDrv_MIU_Restore();
+#endif
 #endif
     return 0;
 }
@@ -4659,7 +4745,6 @@ MSYSTEM_STATIC int __init mod_cmapool_init(void)
         return s32Ret;
     }
 #endif
-    INIT_LIST_HEAD(&heap_info_list);
     cdev_init(&CMAPoolDev.cDevice, &CMAPoolDev.CMAPoolFop);
     if (0!= (s32Ret= cdev_add(&CMAPoolDev.cDevice, dev, MOD_CMAPOOL_DEVICE_COUNT)))
     {

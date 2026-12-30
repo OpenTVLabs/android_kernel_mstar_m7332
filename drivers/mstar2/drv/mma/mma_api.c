@@ -53,6 +53,7 @@
  *****************************************************************************/
 
 #include <linux/random.h>
+#include <linux/rculist.h>
 #include <linux/vmalloc.h>
 #include <linux/syscalls.h>
 #include <linux/version.h>
@@ -273,6 +274,211 @@ int mma_put_pipeid(int pipeid) {
 }
 EXPORT_SYMBOL(mma_put_pipeid);
 
+/* Writers claim a handle under this lock before dropping it for a TEE call.
+ * RCU readers only use addr and length, immutable until the grace period.
+ */
+static DEFINE_MUTEX(physical_buf_lock);
+
+static struct mma_buf_handle *find_physical_buffer(u64 addr)
+{
+    struct mma_buf_handle *handle;
+
+    list_for_each_entry(handle, &mma_dev.physical_buf_list_head, buf_list_node) {
+        if (addr >= handle->addr && addr - handle->addr < handle->length)
+            return handle;
+    }
+    return NULL;
+}
+
+static void remove_physical_buffer(struct mma_buf_handle *handle)
+{
+    list_del_rcu(&handle->buf_list_node);
+    kfree_rcu(handle, rcu);
+    ion_mma_release_notify();
+}
+
+int mma_physical_buffer_authorize(const char *buf_tag, u64 addr, u32 size, u32 pipe_id)
+{
+    struct mma_buf_handle *handle, *existing;
+    struct mutex *heap_lock = NULL, *reservation_lock = NULL;
+    int ret = 0;
+
+    handle = kzalloc(sizeof(*handle), GFP_KERNEL);
+#ifdef CONFIG_MSTAR_CMAPOOL
+    heap_lock = cma_pool_lock_for_authorize(addr, size, &reservation_lock);
+    if (IS_ERR(heap_lock)) {
+        kfree(handle);
+        return PTR_ERR(heap_lock);
+    }
+#endif
+    mutex_lock(&physical_buf_lock);
+    existing = find_physical_buffer(addr);
+    if (existing) {
+        if (!existing->auth_count)
+            ret = -EBUSY;
+        else
+            existing->auth_count++;
+        kfree(handle);
+        goto out;
+    }
+
+    if (!handle) {
+        ret = -ENOMEM;
+        goto out;
+    }
+    handle->pipe_id = pipe_id;
+    handle->physical_state = MMA_PHYSICAL_AUTHORIZING;
+    handle->addr = addr;
+    handle->length = size;
+    strncpy(handle->buf_tag, buf_tag, MAX_NAME_SIZE - 1);
+    /* Reserve the range before asking ION: a release that starts now sees the
+     * reservation, and a release already returning these pages is reported
+     * below.
+     */
+    list_add_rcu(&handle->buf_list_node, &mma_dev.physical_buf_list_head);
+    smp_mb();
+    if (ion_release_in_progress(addr, size)) {
+        remove_physical_buffer(handle);
+        ret = -EBUSY;
+        goto out;
+    }
+    mutex_unlock(&physical_buf_lock);
+    if (reservation_lock) {
+        mutex_unlock(reservation_lock);
+        reservation_lock = NULL;
+    }
+    ret = mma_tee_authorize(addr, size, buf_tag, pipe_id);
+    mutex_lock(&physical_buf_lock);
+    if (ret)
+        remove_physical_buffer(handle);
+    else {
+        handle->auth_count = 1;
+        handle->physical_state = MMA_PHYSICAL_IDLE;
+    }
+out:
+    mutex_unlock(&physical_buf_lock);
+    if (reservation_lock)
+        mutex_unlock(reservation_lock);
+    if (heap_lock)
+        mutex_unlock(heap_lock);
+    CHECK_RETURN(ret);
+    return ret;
+}
+EXPORT_SYMBOL(mma_physical_buffer_authorize);
+
+static void queue_physical_release(struct mma_buf_handle *handle, struct list_head *pending)
+{
+    handle->auth_count = 0;
+    handle->physical_state = MMA_PHYSICAL_REVOKING;
+    list_add_tail(&handle->dfree_list_node, pending);
+}
+
+static void queue_delayed_releases(struct mma_range_t *range, struct list_head *pending)
+{
+    struct mma_buf_handle *handle;
+
+    list_for_each_entry(handle, &mma_dev.physical_buf_list_head, buf_list_node) {
+        if (handle->addr < range->start || handle->addr - range->start >= range->size)
+            continue;
+        if (handle->physical_state == MMA_PHYSICAL_DELAYED)
+            queue_physical_release(handle, pending);
+        else if (handle->physical_state == MMA_PHYSICAL_REVOKING &&
+                 list_empty(&handle->dfree_list_node))
+            /* FREE_RANGE can arrive before a concurrent DELAY_FREE is recorded. */
+            handle->physical_state = MMA_PHYSICAL_REVOKE_AGAIN;
+    }
+}
+
+static void release_physical_buffers(struct list_head *pending)
+{
+    struct mma_buf_handle *handle;
+    struct mma_range_t range;
+    int ret;
+
+    while (!list_empty(pending)) {
+        handle = list_first_entry(pending, struct mma_buf_handle, dfree_list_node);
+        list_del_init(&handle->dfree_list_node);
+        mutex_unlock(&physical_buf_lock);
+        ret = mma_tee_unauthorize(handle->addr, handle->length, handle->buf_tag,
+                                  handle->pipe_id, &range);
+        mutex_lock(&physical_buf_lock);
+        if (ret == MMA_UNAUTH_SUCCESS || ret == MMA_UNAUTH_FREE_RANGE) {
+            remove_physical_buffer(handle);
+            if (ret == MMA_UNAUTH_FREE_RANGE)
+                queue_delayed_releases(&range, pending);
+        } else if (ret == MMA_UNAUTH_DELAY_FREE) {
+            if (handle->physical_state == MMA_PHYSICAL_REVOKE_AGAIN)
+                queue_physical_release(handle, pending);
+            else
+                handle->physical_state = MMA_PHYSICAL_DELAYED;
+        } else {
+            /* An error is not revocation. Let the next release retry. */
+            handle->physical_state = MMA_PHYSICAL_IDLE;
+        }
+    }
+}
+
+int mma_physical_buffer_unauthorize(u64 addr, bool force)
+{
+    struct mma_buf_handle *handle;
+    LIST_HEAD(pending);
+
+    MMA_DEBUG("addr=0x%llx ,force=%d\n", addr, force);
+    mutex_lock(&physical_buf_lock);
+    handle = find_physical_buffer(addr);
+    if (handle && handle->physical_state == MMA_PHYSICAL_IDLE) {
+        if (!force && handle->auth_count > 1)
+            handle->auth_count--;
+        else {
+            queue_physical_release(handle, &pending);
+            release_physical_buffers(&pending);
+        }
+    }
+    mutex_unlock(&physical_buf_lock);
+    return 0;
+}
+EXPORT_SYMBOL(mma_physical_buffer_unauthorize);
+
+void mma_physical_buffer_release_range(u64 start, u64 size)
+{
+    struct mma_buf_handle *handle;
+    LIST_HEAD(pending);
+
+    mutex_lock(&physical_buf_lock);
+    list_for_each_entry(handle, &mma_dev.physical_buf_list_head, buf_list_node) {
+        if (handle->physical_state == MMA_PHYSICAL_IDLE &&
+            handle->addr >= start && handle->length <= size &&
+            handle->addr - start <= size - handle->length)
+            queue_physical_release(handle, &pending);
+    }
+    release_physical_buffers(&pending);
+    mutex_unlock(&physical_buf_lock);
+}
+
+static bool physical_buffer_overlaps(struct mma_buf_handle *handle, u64 start, u64 size)
+{
+    return handle->addr < start ? start - handle->addr < handle->length :
+                                  handle->addr - start < size;
+}
+
+bool mma_physical_buffer_in_use(u64 start, u64 size)
+{
+    struct mma_buf_handle *handle;
+    bool busy = false;
+
+    /* Lock-free: ION consults this from release paths that can run inside
+     * reclaim, where waiting for physical_buf_lock could deadlock.
+     */
+    rcu_read_lock();
+    list_for_each_entry_rcu(handle, &mma_dev.physical_buf_list_head, buf_list_node) {
+        if (physical_buffer_overlaps(handle, start, size)) {
+            busy = true;
+            break;
+        }
+    }
+    rcu_read_unlock();
+    return busy;
+}
 
 int mma_buffer_authorize(int dmabuf_fd, u32 pipe_id)
 {
@@ -383,105 +589,6 @@ int mma_buffer_unauthorize(int dmabuf_fd)
     return 0;
 }
 EXPORT_SYMBOL(mma_buffer_unauthorize);
-
-int mma_physical_buffer_authorize(const char* buf_tag,u64 addr, u32 size,u32 pipe_id)
-{
-    int ret = 0,found = 0;
-    struct mma_buf_handle *handle;
-
-    mutex_lock(&mma_dev.buf_lock);
-    list_for_each_entry(handle, &mma_dev.physical_buf_list_head, buf_list_node) {
-        if(handle->addr <= addr && (handle->addr + handle->length) > addr){
-            found = 1;
-            break;
-        }
-    }
-    mutex_unlock(&mma_dev.buf_lock);
-
-    if(found){
-        handle->auth_count++;
-    }else{
-        ret = mma_tee_authorize(addr, size,buf_tag, (int)pipe_id);
-        if(0 == ret){
-            handle = kzalloc(sizeof(*handle), GFP_KERNEL);
-            if (IS_ERR_OR_NULL(handle))
-            {
-                printk("%s  %d,pointer is NULL or Error\n",__FUNCTION__, __LINE__);
-                return ERR_PTR(ENOMEM);
-            }
-            handle->pipe_id = pipe_id;
-            handle->auth_count = 1;
-            handle->addr = addr;
-            handle->length = size;
-            strncpy(handle->buf_tag, buf_tag, MAX_NAME_SIZE);
-            handle->buf_tag[MAX_NAME_SIZE - 1] = '\0';
-            mutex_lock(&mma_dev.buf_lock);
-            list_add(&handle->buf_list_node, &mma_dev.physical_buf_list_head);
-            mutex_unlock(&mma_dev.buf_lock);
-        }
-    }
-
-    CHECK_RETURN(ret);
-
-    return 0;
-}
-EXPORT_SYMBOL(mma_physical_buffer_authorize);
-
-int mma_physical_buffer_unauthorize(u64 addr,bool force)
-{
-    int ret = 0,found = 0;
-    struct mma_buf_handle *handle,*tmp;
-    struct mma_range_t range_out,range_out2;
-    MMA_DEBUG("addr=0x%llx ,force=%d\n", addr,force);
-    mutex_lock(&mma_dev.buf_lock);
-    list_for_each_entry(handle, &mma_dev.physical_buf_list_head, buf_list_node) {
-        if(handle->addr <= addr && (handle->addr + handle->length) > addr){
-            found = 1;
-            break;
-        }
-    }
-    mutex_unlock(&mma_dev.buf_lock);
-
-    if(found){
-        if((force && handle->auth_count != 0) || handle->auth_count == 1){
-            handle->auth_count = 0;
-            ret = mma_tee_unauthorize(handle->addr,handle->length,handle->buf_tag,handle->pipe_id,&range_out);
-            if (MMA_UNAUTH_DELAY_FREE == ret) {
-                mutex_lock(&mma_dev.buf_lock);
-                list_del(&handle->buf_list_node);
-                list_add(&handle->dfree_list_node, &mma_dev.physical_dfree_list_head);
-                mutex_unlock(&mma_dev.buf_lock);
-                goto out;
-            } else if (MMA_UNAUTH_FREE_RANGE == ret){
-                mutex_lock(&mma_dev.buf_lock);
-                list_for_each_entry(tmp, &mma_dev.physical_dfree_list_head, dfree_list_node) {
-                    if(tmp && (tmp->addr >= range_out.start) &&(tmp->addr < (range_out.start+ range_out.size))) {
-                        list_del(&tmp->dfree_list_node);
-                        mutex_unlock(&mma_dev.buf_lock);
-                        ret = mma_tee_unauthorize(tmp->addr,tmp->length,tmp->buf_tag,tmp->pipe_id,&range_out2);
-                        mutex_lock(&mma_dev.buf_lock);
-                        kfree(tmp);
-                        tmp = NULL;
-                    }
-                }
-                mutex_unlock(&mma_dev.buf_lock);
-            }
-        }else if(handle->auth_count > 1){
-            handle->auth_count--;
-            goto out;
-        }else{
-            //handle->auth_count == 0,do nothing
-        }
-        mutex_lock(&mma_dev.buf_lock);
-        list_del(&handle->buf_list_node);
-        mutex_unlock(&mma_dev.buf_lock);
-        kfree(handle);
-    }
-out:
-
-    return 0;
-}
-EXPORT_SYMBOL(mma_physical_buffer_unauthorize);
 
 int mma_free(int dmabuf_fd)
 {

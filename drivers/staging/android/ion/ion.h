@@ -81,7 +81,14 @@ struct ion_buffer {
 #endif
 };
 
-void ion_buffer_destroy(struct ion_buffer *buffer);
+size_t ion_buffer_destroy(struct ion_buffer *buffer);
+
+#ifdef CONFIG_MP_MMA_ENABLE
+bool ion_release_in_progress(u64 addr, u64 size);
+bool ion_page_release_begin(struct page *page, unsigned int order);
+void ion_page_release_end(void);
+void ion_mma_release_notify(void);
+#endif
 
 /**
  * struct ion_device - the metadata of the ion device node

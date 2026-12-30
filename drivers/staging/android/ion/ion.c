@@ -9,6 +9,7 @@
 #include <linux/debugfs.h>
 #include <linux/device.h>
 #include <linux/dma-buf.h>
+#include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/export.h>
 #include <linux/file.h>
@@ -22,8 +23,12 @@
 #include <linux/mm.h>
 #include <linux/mm_types.h>
 #include <linux/module.h>
+#include <linux/percpu.h>
 #include <linux/rbtree.h>
+#include <linux/rculist.h>
+#include <linux/scatterlist.h>
 #include <linux/sched/task.h>
+#include <linux/workqueue.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
@@ -141,7 +146,7 @@ err2:
 	return ERR_PTR(ret);
 }
 
-void ion_buffer_destroy(struct ion_buffer *buffer)
+static void ion_buffer_release_pages(struct ion_buffer *buffer)
 {
 	if (buffer->kmap_cnt > 0) {
 		pr_warn_once("%s: buffer still mapped in the kernel\n",
@@ -149,7 +154,379 @@ void ion_buffer_destroy(struct ion_buffer *buffer)
 		buffer->heap->ops->unmap_kernel(buffer->heap, buffer);
 	}
 	buffer->heap->ops->free(buffer);
+}
+
+#ifdef CONFIG_MP_MMA_ENABLE
+/* A physical authorization can outlive the dma_buf that owns the pages, so
+ * ION must not return them to Linux while an authorization covers them.
+ * A release publishes itself before it looks at the authorizations, and an
+ * authorization reserves its range before it looks at the releases, so both
+ * orders are safe. Neither side waits for a lock the other holds, which keeps
+ * release paths usable inside reclaim.
+ */
+extern bool mma_physical_buffer_in_use(u64 start, u64 size);
+
+struct ion_release_range {
+	u64 start;
+	u64 size;
+};
+
+/* Only the first chunk is linked into the RCU list. */
+struct ion_release {
+	struct list_head node;
+	struct rcu_head rcu;
+	struct ion_release *next;
+	unsigned int nr;
+	struct ion_release_range *ranges;
+};
+
+struct ion_release_chunk {
+	struct ion_release release;
+	struct ion_release_range ranges[];
+};
+
+struct ion_release_fallback {
+	struct ion_release release;
+	struct ion_release_range span;
+	atomic_t claimed;
+};
+
+static struct ion_release_fallback ion_fallbacks[NR_CPUS];
+static DEFINE_SPINLOCK(ion_pending_lock);
+static LIST_HEAD(ion_pending_buffers);
+static LIST_HEAD(ion_waiting_for_snapshot);
+static DEFINE_SPINLOCK(ion_releasing_lock);
+static LIST_HEAD(ion_releases);
+static atomic_t ion_notify_seq = ATOMIC_INIT(0);
+static struct workqueue_struct *ion_retry_wq;
+static void ion_snapshot_work_fn(struct work_struct *work);
+static DECLARE_WORK(ion_snapshot_work, ion_snapshot_work_fn);
+
+/* Pool shrink runs in process context. Pin the CPU through __free_pages()
+ * so a single atomic snapshot per CPU suffices, even in direct reclaim.
+ * Store order + 1 in the page offset, reserving zero for an idle CPU.
+ */
+static DEFINE_PER_CPU(atomic64_t, ion_pool_release);
+
+void ion_page_release_end(void)
+{
+	smp_mb();
+	atomic64_set(this_cpu_ptr(&ion_pool_release), 0);
+	put_cpu_ptr(&ion_pool_release);
+}
+
+bool ion_page_release_begin(struct page *page, unsigned int order)
+{
+	u64 start = page_to_phys(page);
+	atomic64_t *slot = get_cpu_ptr(&ion_pool_release);
+
+	atomic64_set(slot, start | (order + 1));
+	smp_mb();
+	if (!mma_physical_buffer_in_use(start, (u64)PAGE_SIZE << order))
+		return true;
+
+	ion_page_release_end();
+	return false;
+}
+
+static void ion_release_free(struct ion_release *release)
+{
+	while (release) {
+		struct ion_release *next = release->next;
+
+		kfree(release);
+		release = next;
+	}
+}
+
+static void ion_release_free_rcu(struct rcu_head *rcu)
+{
+	ion_release_free(container_of(rcu, struct ion_release, rcu));
+}
+
+static void ion_fallback_free_rcu(struct rcu_head *rcu)
+{
+	struct ion_release_fallback *slot;
+	bool waiting;
+
+	slot = container_of(rcu, struct ion_release_fallback, release.rcu);
+	spin_lock_bh(&ion_pending_lock);
+	atomic_set_release(&slot->claimed, 0);
+	waiting = !list_empty(&ion_waiting_for_snapshot);
+	spin_unlock_bh(&ion_pending_lock);
+
+	/* Retiring a slot says nothing about reservations. Retrying those
+	 * here would keep cycling a backlog of still-authorized buffers.
+	 */
+	if (waiting)
+		queue_work(ion_retry_wq, &ion_snapshot_work);
+}
+
+static struct ion_release_fallback *ion_claim_fallback(void)
+{
+	struct ion_release_fallback *slot;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(ion_fallbacks); i++) {
+		slot = &ion_fallbacks[i];
+		if (!atomic_cmpxchg_acquire(&slot->claimed, 0, 1))
+			return slot;
+	}
+	return NULL;
+}
+
+static struct ion_release *ion_release_span(struct sg_table *table,
+					    struct ion_release_fallback *slot)
+{
+	struct scatterlist *sg;
+	u64 first = ~0ULL, end = 0;
+	unsigned int i;
+
+	/* Scatterlist order need not match physical address order. */
+	for_each_sg(table->sgl, sg, table->nents, i) {
+		u64 start = sg_phys(sg);
+
+		first = min(first, start);
+		end = max(end, start + sg->length);
+	}
+	slot->span.start = first;
+	slot->span.size = end - first;
+	slot->release.nr = 1;
+	slot->release.ranges = &slot->span;
+	return &slot->release;
+}
+
+static struct ion_release *ion_release_snapshot(struct sg_table *table)
+{
+	struct ion_release *release = NULL;
+	const unsigned int capacity = (PAGE_SIZE - sizeof(struct ion_release_chunk)) /
+				      sizeof(release->ranges[0]);
+	struct scatterlist *sg;
+	unsigned int i;
+
+	for_each_sg(table->sgl, sg, table->nents, i) {
+		if (!release || release->nr == capacity) {
+			unsigned int nr = min(capacity, table->nents - i);
+			struct ion_release_chunk *chunk;
+
+			chunk = kmalloc(struct_size(chunk, ranges, nr),
+					GFP_NOWAIT | __GFP_NOWARN);
+			if (!chunk) {
+				ion_release_free(release);
+				return NULL;
+			}
+			chunk->release.next = release;
+			chunk->release.nr = 0;
+			chunk->release.ranges = chunk->ranges;
+			release = &chunk->release;
+		}
+		release->ranges[release->nr].start = sg_phys(sg);
+		release->ranges[release->nr].size = sg->length;
+		release->nr++;
+	}
+	return release;
+}
+
+#define for_each_ion_release_range(release, chunk, range)		\
+	for ((chunk) = (release); (chunk); (chunk) = (chunk)->next)	\
+		for ((range) = (chunk)->ranges;				\
+		     (range) < (chunk)->ranges + (chunk)->nr; (range)++)
+
+static bool ion_release_overlaps(u64 addr, u64 size, u64 start, u64 len)
+{
+	return addr < start ? start - addr < size : addr - start < len;
+}
+
+bool ion_release_in_progress(u64 addr, u64 size)
+{
+	struct ion_release *release, *chunk;
+	struct ion_release_range *range;
+	bool busy = false;
+	int cpu;
+
+	if (!size)
+		return false;
+
+	rcu_read_lock();
+	for_each_possible_cpu(cpu) {
+		u64 entry = atomic64_read(per_cpu_ptr(&ion_pool_release, cpu));
+		u64 start = round_down(entry, PAGE_SIZE);
+
+		if (entry && ion_release_overlaps(addr, size, start,
+				(u64)PAGE_SIZE << (entry - start - 1))) {
+			busy = true;
+			goto out;
+		}
+	}
+	list_for_each_entry_rcu(release, &ion_releases, node) {
+		for_each_ion_release_range(release, chunk, range) {
+			if (ion_release_overlaps(addr, size, range->start,
+						 range->size)) {
+				busy = true;
+				goto out;
+			}
+		}
+	}
+out:
+	rcu_read_unlock();
+	return busy;
+}
+
+static void ion_buffer_park(struct ion_buffer *buffer, int seq);
+
+static size_t ion_destroy_with_snapshot(struct ion_buffer *buffer,
+					struct ion_release *release,
+					void (*retire)(struct rcu_head *))
+{
+	struct sg_table *table = buffer->sg_table;
+	struct scatterlist *sg;
+	size_t size = buffer->size;
+	int seq = atomic_read(&ion_notify_seq);
+	unsigned int i;
+	bool busy = false;
+
+	spin_lock(&ion_releasing_lock);
+	list_add_rcu(&release->node, &ion_releases);
+	spin_unlock(&ion_releasing_lock);
+	smp_mb();
+
+	/* A reservation in a hole of the fallback span owns none of our pages. */
+	for_each_sg(table->sgl, sg, table->nents, i) {
+		if (mma_physical_buffer_in_use(sg_phys(sg), sg->length)) {
+			busy = true;
+			goto unpublish;
+		}
+	}
+	ion_buffer_release_pages(buffer);
+
+unpublish:
+	spin_lock(&ion_releasing_lock);
+	list_del_rcu(&release->node);
+	spin_unlock(&ion_releasing_lock);
+	call_rcu(&release->rcu, retire);
+	if (busy) {
+		ion_buffer_park(buffer, seq);
+		return 0;
+	}
 	kfree(buffer);
+	return size;
+}
+
+static size_t ion_destroy_with_fallback(struct ion_buffer *buffer,
+					struct ion_release_fallback *slot)
+{
+	return ion_destroy_with_snapshot(buffer,
+					 ion_release_span(buffer->sg_table, slot),
+					 ion_fallback_free_rcu);
+}
+
+static void ion_snapshot_work_fn(struct work_struct *work)
+{
+	struct ion_release_fallback *slot;
+	struct ion_buffer *buffer;
+	unsigned int i;
+
+	/* Keep the FIFO visible to direct releases until each head has a
+	 * slot. A pass grants at most one pool's worth of slots.
+	 */
+	for (i = 0; i < ARRAY_SIZE(ion_fallbacks); i++) {
+		spin_lock_bh(&ion_pending_lock);
+		if (list_empty(&ion_waiting_for_snapshot))
+			goto done;
+		slot = ion_claim_fallback();
+		if (!slot)
+			goto done;
+		buffer = list_first_entry(&ion_waiting_for_snapshot,
+					  struct ion_buffer, list);
+		list_del(&buffer->list);
+		spin_unlock_bh(&ion_pending_lock);
+
+		ion_destroy_with_fallback(buffer, slot);
+	}
+	return;
+done:
+	spin_unlock_bh(&ion_pending_lock);
+}
+
+static void ion_pending_work_fn(struct work_struct *work)
+{
+	struct ion_buffer *buffer, *next;
+	LIST_HEAD(retry);
+
+	/* Re-parked buffers belong to a later pass. */
+	spin_lock_bh(&ion_pending_lock);
+	list_splice_init(&ion_pending_buffers, &retry);
+	spin_unlock_bh(&ion_pending_lock);
+
+	list_for_each_entry_safe(buffer, next, &retry, list) {
+		list_del(&buffer->list);
+		ion_buffer_destroy(buffer);
+	}
+}
+static DECLARE_WORK(ion_pending_work, ion_pending_work_fn);
+
+static void ion_pending_timeout_fn(struct work_struct *work)
+{
+	if (!list_empty(&ion_waiting_for_snapshot))
+		queue_work(ion_retry_wq, &ion_snapshot_work);
+	queue_work(ion_retry_wq, &ion_pending_work);
+}
+static DECLARE_DELAYED_WORK(ion_pending_timeout, ion_pending_timeout_fn);
+
+void ion_mma_release_notify(void)
+{
+	/* Fully ordered: removal precedes the sequence change, which precedes
+	 * the pending-list test paired with ion_buffer_park().
+	 */
+	atomic_inc_return(&ion_notify_seq);
+	if (!list_empty(&ion_pending_buffers))
+		queue_work(ion_retry_wq, &ion_pending_work);
+}
+
+static void ion_buffer_park(struct ion_buffer *buffer, int seq)
+{
+	spin_lock_bh(&ion_pending_lock);
+	list_add_tail(&buffer->list, &ion_pending_buffers);
+	spin_unlock_bh(&ion_pending_lock);
+
+	/* Catch a notification between the MMA query and parking. */
+	smp_mb();
+	if (seq != atomic_read(&ion_notify_seq))
+		queue_work(ion_retry_wq, &ion_pending_work);
+	else
+		queue_delayed_work(ion_retry_wq, &ion_pending_timeout, HZ);
+}
+#endif
+
+size_t ion_buffer_destroy(struct ion_buffer *buffer)
+{
+#ifdef CONFIG_MP_MMA_ENABLE
+	struct ion_release_fallback *slot = NULL;
+	struct ion_release *release = ion_release_snapshot(buffer->sg_table);
+
+	if (release)
+		return ion_destroy_with_snapshot(buffer, release,
+						 ion_release_free_rcu);
+
+	spin_lock_bh(&ion_pending_lock);
+	if (list_empty(&ion_waiting_for_snapshot))
+		slot = ion_claim_fallback();
+	if (!slot)
+		list_add_tail(&buffer->list, &ion_waiting_for_snapshot);
+	spin_unlock_bh(&ion_pending_lock);
+
+	if (!slot) {
+		queue_delayed_work(ion_retry_wq, &ion_pending_timeout, HZ);
+		return 0;
+	}
+	return ion_destroy_with_fallback(buffer, slot);
+#else
+	size_t size = buffer->size;
+
+	ion_buffer_release_pages(buffer);
+	kfree(buffer);
+	return size;
+#endif
 }
 
 static void _ion_buffer_destroy(struct ion_buffer *buffer)
@@ -768,6 +1145,13 @@ static int ion_device_create(void)
 	if (!idev)
 		return -ENOMEM;
 
+#ifdef CONFIG_MP_MMA_ENABLE
+	ion_retry_wq = alloc_workqueue("ion_retry", WQ_MEM_RECLAIM, 0);
+	if (!ion_retry_wq) {
+		kfree(idev);
+		return -ENOMEM;
+	}
+#endif
 	idev->dev.minor = MISC_DYNAMIC_MINOR;
 	idev->dev.name = "ion";
 	idev->dev.fops = &ion_fops;
@@ -795,6 +1179,9 @@ static int ion_device_create(void)
 err_sysfs:
 	misc_deregister(&idev->dev);
 err_reg:
+#ifdef CONFIG_MP_MMA_ENABLE
+	destroy_workqueue(ion_retry_wq);
+#endif
 	kfree(idev);
 	return ret;
 }

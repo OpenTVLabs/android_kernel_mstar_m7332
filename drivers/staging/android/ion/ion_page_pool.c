@@ -12,12 +12,7 @@
 
 #include "ion.h"
 
-/*
- * We avoid atomic_long_t to minimize cache flushes at the cost of possible
- * race which would result in a small accounting inaccuracy that we can
- * tolerate.
- */
-static long nr_total_pages;
+static atomic_long_t nr_total_pages = ATOMIC_LONG_INIT(0);
 
 #if CONFIG_MP_MMA_UMA_WITH_NARROW
 static void *ion_page_pool_alloc_pages(struct ion_page_pool *pool,unsigned long flags)
@@ -73,7 +68,7 @@ static void ion_page_pool_add(struct ion_page_pool *pool, struct page *page)
 		list_add_tail(&page->lru, &pool->low_items);
 		pool->low_count++;
 	}
-	nr_total_pages += 1 << pool->order;
+	atomic_long_add(1 << pool->order, &nr_total_pages);
 	mod_node_page_state(page_pgdat(page), NR_KERNEL_MISC_RECLAIMABLE,
 			    				1 <<  pool->order);
 	mutex_unlock(&pool->mutex);
@@ -90,7 +85,7 @@ static void ion_page_pool_add(struct ion_page_pool *pool, struct page *page)
 		pool->low_count++;
 	}
 
-	nr_total_pages += 1 << pool->order;
+	atomic_long_add(1 << pool->order, &nr_total_pages);
 	mod_node_page_state(page_pgdat(page), NR_KERNEL_MISC_RECLAIMABLE,
 							1 << pool->order);
 	mutex_unlock(&pool->mutex);
@@ -111,7 +106,7 @@ static struct page *ion_page_pool_remove(struct ion_page_pool *pool, bool high)
 	}
 
 	list_del(&page->lru);
-	nr_total_pages -= 1 << pool->order;
+	atomic_long_sub(1 << pool->order, &nr_total_pages);
 	mod_node_page_state(page_pgdat(page), NR_KERNEL_MISC_RECLAIMABLE,
 							-(1 << pool->order));
 	return page;
@@ -161,7 +156,16 @@ void ion_page_pool_free(struct ion_page_pool *pool, struct page *page)
 	BUG_ON(pool->order != compound_order(page));
 
 #ifdef CONFIG_MP_CMA_PATCH_ION_LOW_ORDER_ALLOC
+#ifdef CONFIG_MP_MMA_ENABLE
+	if (!ion_page_release_begin(page, pool->order)) {
+		ion_page_pool_add(pool, page);
+		return;
+	}
+#endif
 	ion_page_pool_free_pages(pool, page);
+#ifdef CONFIG_MP_MMA_ENABLE
+	ion_page_release_end();
+#endif
 #else
 	ion_page_pool_add(pool, page);
 #endif
@@ -169,26 +173,24 @@ void ion_page_pool_free(struct ion_page_pool *pool, struct page *page)
 
 static int ion_page_pool_total(struct ion_page_pool *pool, bool high)
 {
-	int count = pool->low_count;
+	int count = READ_ONCE(pool->low_count);
 
 	if (high)
-		count += pool->high_count;
+		count += READ_ONCE(pool->high_count);
 
 	return count << pool->order;
 }
 
 long ion_page_pool_nr_pages(void)
 {
-	/* Correct possible overflow caused by racing writes */
-	if (nr_total_pages < 0)
-		nr_total_pages = 0;
-	return nr_total_pages;
+	return atomic_long_read(&nr_total_pages);
 }
 
 int ion_page_pool_shrink(struct ion_page_pool *pool, gfp_t gfp_mask,
 			 int nr_to_scan)
 {
 	int freed = 0;
+	int low_left, high_left;
 	bool high;
 
 	if (current_is_kswapd())
@@ -199,20 +201,46 @@ int ion_page_pool_shrink(struct ion_page_pool *pool, gfp_t gfp_mask,
 	if (nr_to_scan == 0)
 		return ion_page_pool_total(pool, high);
 
-	while (freed < nr_to_scan) {
+	/* Rotate reserved compounds without changing any counters. Bound each
+	 * list separately so a busy low list cannot starve eligible highmem.
+	 */
+	low_left = READ_ONCE(pool->low_count);
+	high_left = high ? READ_ONCE(pool->high_count) : 0;
+	while (freed < nr_to_scan && (low_left || high_left)) {
 		struct page *page;
+		bool from_high;
 
-		mutex_lock(&pool->mutex);
-		if (pool->low_count) {
-			page = ion_page_pool_remove(pool, false);
-		} else if (high && pool->high_count) {
-			page = ion_page_pool_remove(pool, true);
+		if (!mutex_trylock(&pool->mutex))
+			break;
+		if (low_left && pool->low_count) {
+			from_high = false;
+			low_left--;
+		} else if (high_left && pool->high_count) {
+			from_high = true;
+			high_left--;
 		} else {
 			mutex_unlock(&pool->mutex);
 			break;
 		}
+#ifdef CONFIG_MP_MMA_ENABLE
+		{
+			struct list_head *items = from_high ? &pool->high_items :
+							      &pool->low_items;
+
+			page = list_first_entry(items, struct page, lru);
+			if (!ion_page_release_begin(page, pool->order)) {
+				list_move_tail(&page->lru, items);
+				mutex_unlock(&pool->mutex);
+				continue;
+			}
+		}
+#endif
+		page = ion_page_pool_remove(pool, from_high);
 		mutex_unlock(&pool->mutex);
 		ion_page_pool_free_pages(pool, page);
+#ifdef CONFIG_MP_MMA_ENABLE
+		ion_page_release_end();
+#endif
 		freed += (1 << pool->order);
 	}
 

@@ -194,9 +194,8 @@ static size_t _ion_heap_freelist_drain(struct ion_heap *heap, size_t size,
 		heap->free_list_size -= buffer->size;
 		if (skip_pools)
 			buffer->private_flags |= ION_PRIV_FLAG_SHRINKER_FREE;
-		total_drained += buffer->size;
 		spin_unlock(&heap->free_lock);
-		ion_buffer_destroy(buffer);
+		total_drained += ion_buffer_destroy(buffer);
 		spin_lock(&heap->free_lock);
 	}
 	spin_unlock(&heap->free_lock);

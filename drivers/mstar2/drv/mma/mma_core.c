@@ -89,7 +89,9 @@
 #include "MsTypes.h"
 extern struct CMA_BootArgs_Config cma_config[MAX_CMA_AREAS];
 
-struct mma_device mma_dev;
+struct mma_device mma_dev = {
+	.physical_buf_list_head = LIST_HEAD_INIT(mma_dev.physical_buf_list_head),
+};
 static int mma_support = 0;
 
 union mma_ioctl_data{
@@ -1590,8 +1592,6 @@ static int __init mma_driver_init(void)
 	INIT_LIST_HEAD(&mma_dev.buf_list_head);
 	INIT_LIST_HEAD(&mma_dev.dfree_list_head);
 	INIT_LIST_HEAD(&mma_dev.space_list_head);
-	INIT_LIST_HEAD(&mma_dev.physical_buf_list_head);
-	INIT_LIST_HEAD(&mma_dev.physical_dfree_list_head);
 
 	idr_init(&mma_dev.global_name_idr);
 

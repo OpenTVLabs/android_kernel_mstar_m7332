@@ -97,6 +97,14 @@
 #define MMA_FLAG_2XIOVA  (1<< 3) //1:mapping double size iova
 
 
+enum mma_physical_state {
+    MMA_PHYSICAL_AUTHORIZING,
+    MMA_PHYSICAL_IDLE,
+    MMA_PHYSICAL_REVOKING,
+    MMA_PHYSICAL_DELAYED,
+    MMA_PHYSICAL_REVOKE_AGAIN,
+};
+
 struct mma_buf_handle {
 	char buf_tag[MAX_NAME_SIZE];
 	struct delayed_work work;
@@ -127,6 +135,8 @@ struct mma_buf_handle {
     struct page **pages;
     u32 num_pages;
     int flag;
+    enum mma_physical_state physical_state;
+    struct rcu_head rcu;
 };
 
 struct mma_space_handle {
@@ -157,7 +167,6 @@ struct mma_device {
 
 	struct list_head dfree_list_head;
 	struct list_head physical_buf_list_head;
-	struct list_head physical_dfree_list_head;
 
 	struct kobject *mma_kobj;
 	struct list_head debugfs_list_head;
@@ -191,5 +200,10 @@ struct mma_buf_handle* __mma_find_buf_handle(void *vaddr);
 int __mma_get_space_tag(const char* buf_tag, char** space_tag);
 int __mma_handle_release(struct mma_buf_handle *handle);
 int __mma_support(void);
+bool ion_release_in_progress(u64 addr, u64 size);
+void ion_mma_release_notify(void);
+struct mutex *cma_pool_lock_for_authorize(u64 addr, u32 size, struct mutex **reservation_lock);
+void mma_physical_buffer_release_range(u64 start, u64 size);
+bool mma_physical_buffer_in_use(u64 start, u64 size);
 
 #endif
