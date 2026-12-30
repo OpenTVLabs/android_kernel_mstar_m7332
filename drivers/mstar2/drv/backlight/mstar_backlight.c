@@ -68,6 +68,7 @@ base on linux/drivers/video/backlight/pwm_bl.c
 #include <linux/slab.h>
 #include <linux/gpio.h>
 #include <linux/mstar_ctv_led.h>
+#include <linux/mutex.h>
 
 #include "mhal_gpio_reg.h"
 #ifdef CONFIG_MSTAR_PWM
@@ -111,7 +112,115 @@ struct pwm_bl_data {
     unsigned short led_pwm_ctrl_suspend_duty;
     unsigned short led_pwm_ctrl_suspend_div;
     unsigned char led_pwm_ctrl_suspend_polarity;
+#ifdef CONFIG_MSTAR_FG95_PANEL_BRIGHTNESS
+    struct mutex panel_lock;
+    bool panel_registered;
+    bool panel_suspended;
+    unsigned int panel_saved_duty;
+#endif
 };
+
+#ifdef CONFIG_MSTAR_FG95_PANEL_BRIGHTNESS
+#define FG95_PWM_PERIOD 199
+#define FG95_DUTY_MIN 47
+#define FG95_DUTY_MAX 177
+#define FG95_DUTY_RANGE (FG95_DUTY_MAX - FG95_DUTY_MIN)
+
+static int fg95_panel_read_duty(struct pwm_bl_data *pb, U32 *duty)
+{
+    U32 period, polarity;
+
+    if (pb->panel_suspended)
+        return -EBUSY;
+    if (MDrv_PWM_GetProperty(E_PWM_GetPeriod, E_PWM_CH0, &period) != E_PWM_OK ||
+        MDrv_PWM_GetProperty(E_PWM_GetPolarity, E_PWM_CH0, &polarity) != E_PWM_OK ||
+        MDrv_PWM_GetProperty(E_PWM_GetDutyCycle, E_PWM_CH0, duty) != E_PWM_OK)
+        return -EIO;
+    if (period != FG95_PWM_PERIOD || polarity ||
+        *duty < FG95_DUTY_MIN || *duty > FG95_DUTY_MAX)
+        return -ENODEV;
+    return 0;
+}
+
+static int fg95_panel_set_duty(struct pwm_bl_data *pb, U32 duty)
+{
+    U32 actual;
+    int ret = fg95_panel_read_duty(pb, &actual);
+
+    if (ret || actual == duty)
+        return ret;
+    if (MDrv_PWM_DutyCycle(E_PWM_CH0, duty) != E_PWM_OK ||
+        MDrv_PWM_GetProperty(E_PWM_GetDutyCycle, E_PWM_CH0, &actual) != E_PWM_OK ||
+        actual != duty)
+        return -EIO;
+    return 0;
+}
+
+static ssize_t panel_brightness_show(struct device *dev,
+                                     struct device_attribute *attr, char *buf)
+{
+    struct pwm_bl_data *pb = bl_get_data(dev_get_drvdata(dev));
+    U32 duty;
+    int ret;
+
+    mutex_lock(&pb->panel_lock);
+    ret = fg95_panel_read_duty(pb, &duty);
+    mutex_unlock(&pb->panel_lock);
+    if (ret)
+        return ret;
+    return scnprintf(buf, PAGE_SIZE, "%u\n",
+                     DIV_ROUND_CLOSEST((duty - FG95_DUTY_MIN) * 100,
+                                       FG95_DUTY_RANGE));
+}
+
+static ssize_t panel_brightness_store(struct device *dev,
+                                      struct device_attribute *attr,
+                                      const char *buf, size_t count)
+{
+    struct pwm_bl_data *pb = bl_get_data(dev_get_drvdata(dev));
+    unsigned int percent;
+    U32 duty;
+    int ret;
+
+    ret = kstrtouint(buf, 10, &percent);
+    if (ret)
+        return ret;
+    if (percent > 100)
+        return -ERANGE;
+
+    duty = FG95_DUTY_MIN + DIV_ROUND_CLOSEST(percent * FG95_DUTY_RANGE, 100);
+    mutex_lock(&pb->panel_lock);
+    ret = fg95_panel_set_duty(pb, duty);
+    if (!ret)
+        pb->panel_saved_duty = duty;
+    mutex_unlock(&pb->panel_lock);
+    if (ret)
+        return ret;
+    return count;
+}
+static DEVICE_ATTR_RW(panel_brightness);
+
+static void fg95_panel_register(struct pwm_bl_data *pb)
+{
+    struct device_node *node = pb->dev->of_node;
+    u32 gpio, inverse;
+    int ret;
+
+    if (!node || !of_device_is_available(node) ||
+        !of_device_is_compatible(node, "backlight") ||
+        of_property_read_u32(node, "bl_ctrl", &gpio) || gpio != 6 ||
+        of_property_read_u32(node, "bl_ctrl_inverse", &inverse) || inverse ||
+        pb->enable_gpio != gpio || pb->is_led_pwm_ctrl)
+        return;
+
+    mutex_init(&pb->panel_lock);
+    ret = device_create_file(pb->dev, &dev_attr_panel_brightness);
+    if (ret)
+        dev_warn(pb->dev, "panel brightness unavailable: %d\n", ret);
+    else
+        pb->panel_registered = true;
+}
+#endif
 
 //static struct platform_device mstar_backlight = {
 //        .name = "backlight",
@@ -559,6 +668,9 @@ static int pwm_backlight_probe(struct platform_device *pdev)
         backlight_update_status(bl);
 
     platform_set_drvdata(pdev, bl);
+#ifdef CONFIG_MSTAR_FG95_PANEL_BRIGHTNESS
+    fg95_panel_register(pb);
+#endif
     return 0;
 
 err_alloc:
@@ -572,6 +684,10 @@ static int pwm_backlight_remove(struct platform_device *pdev)
     struct backlight_device *bl = platform_get_drvdata(pdev);
     struct pwm_bl_data *pb = bl_get_data(bl);
 
+#ifdef CONFIG_MSTAR_FG95_PANEL_BRIGHTNESS
+    if (pb->panel_registered)
+        device_remove_file(&pdev->dev, &dev_attr_panel_brightness);
+#endif
     backlight_device_unregister(bl);
     if (pb->ctv_led_registered)
         mstar_ctv_led_unregister(&pdev->dev);
@@ -588,6 +704,13 @@ static int pwm_backlight_suspend(struct device *dev)
     struct backlight_device *bl = dev_get_drvdata(dev);
     struct pwm_bl_data *pb = bl_get_data(bl);
 
+#ifdef CONFIG_MSTAR_FG95_PANEL_BRIGHTNESS
+    if (pb->panel_registered) {
+        mutex_lock(&pb->panel_lock);
+        pb->panel_suspended = true;
+        mutex_unlock(&pb->panel_lock);
+    }
+#endif
     if (pb->is_led_pwm_ctrl == true) {
 #ifdef CONFIG_MSTAR_PWM
         printk(KERN_INFO "backlight: set led pwm in suspend\n");
@@ -650,6 +773,20 @@ static int pwm_backlight_resume(struct device *dev)
     if (pb->ctv_led_registered)
         mstar_ctv_led_suspend(dev, false);
 
+#ifdef CONFIG_MSTAR_FG95_PANEL_BRIGHTNESS
+    if (pb->panel_registered) {
+        int ret;
+
+        mutex_lock(&pb->panel_lock);
+        pb->panel_suspended = false;
+        if (pb->panel_saved_duty) {
+            ret = fg95_panel_set_duty(pb, pb->panel_saved_duty);
+            if (ret)
+                dev_warn(dev, "panel brightness restore failed: %d\n", ret);
+        }
+        mutex_unlock(&pb->panel_lock);
+    }
+#endif
     return 0;
 }
 #endif
