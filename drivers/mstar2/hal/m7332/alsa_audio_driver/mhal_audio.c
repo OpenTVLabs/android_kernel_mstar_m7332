@@ -1196,15 +1196,17 @@ static int _mhal_alsa_dma_reader_init(void)
 			return -EFAULT;
 		}
 
-		/* convert Bus Address to Virtual Address */
-		if (g_pcm_dmaRdr1_base_va == 0)	{
-			g_pcm_dmaRdr1_base_va = (ptrdiff_t)ioremap_wc(audio_pcm_dmaRdr_base_ba, audio_pcm_dmaRdr_bufSz);
-			if (g_pcm_dmaRdr1_base_va == 0) {
-				MAD_PRINT(KERN_ERR "Error! fail to convert PCM Playback1 Buffer Bus Address to Virtual Address\n");
-				return -ENOMEM;
-			}
+		/* A new rate can grow the ring. Replace the mapping without
+		 * dropping DSP ownership via close, and keep it on map failure.
+		 */
+		audio_pcm_dmaRdr_base_va = (ptrdiff_t)ioremap_wc(audio_pcm_dmaRdr_base_ba, audio_pcm_dmaRdr_bufSz);
+		if (!audio_pcm_dmaRdr_base_va) {
+			MAD_PRINT(KERN_ERR "Error! fail to convert PCM Playback1 Buffer Bus Address to Virtual Address\n");
+			return -ENOMEM;
 		}
-		audio_pcm_dmaRdr_base_va = g_pcm_dmaRdr1_base_va;
+		if (g_pcm_dmaRdr1_base_va)
+			iounmap((void *)g_pcm_dmaRdr1_base_va);
+		g_pcm_dmaRdr1_base_va = audio_pcm_dmaRdr_base_va;
 
 		dma_reader->str_mode_info.physical_addr = audio_pcm_dmaRdr_base_pa;
 		dma_reader->str_mode_info.bus_addr = audio_pcm_dmaRdr_base_ba;
@@ -1359,8 +1361,8 @@ static int _mhal_alsa_dma_reader_suspend(void)
 	return 0;
 }
 
-/* Hardware reports only complete lines. The first two readers require
- * level < high_threshold; software readers allow equality.
+/* An empty SW reader can exceed high_threshold, but an entire lap
+ * would publish the same line pointer as no write at all.
  */
 static unsigned int _mhal_alsa_writable(struct MStar_DMA_Reader_Struct *reader,
 				       unsigned int lines, bool strict)
@@ -1368,9 +1370,29 @@ static unsigned int _mhal_alsa_writable(struct MStar_DMA_Reader_Struct *reader,
 	unsigned int used = lines * _MAD_BYTES_IN_LINE + reader->remain_size + strict;
 	unsigned int bytes = reader->high_threshold;
 
+	if (!strict && !lines)
+		bytes = reader->buffer.size - 1;
 	if (used >= bytes)
 		return 0;
 	return (bytes - used) >> (reader->channel_mode == E_MONO);
+}
+
+static unsigned int _mhal_alsa_dma_size(unsigned int rate, unsigned int mode,
+				       unsigned int queue_ms)
+{
+	unsigned int bytes = ALIGN(((rate << mode) * queue_ms) / 1000, _MAD_BYTES_IN_LINE);
+
+	return mode == E_MONO ? bytes * 2 : bytes;
+}
+
+/* Every input frame becomes a stereo S16 pair, including duplicated mono.
+ * Allow for up to a line minus one pair left from a previous write.
+ */
+static unsigned int _mhal_alsa_max_write_frames(unsigned int ring, bool strict)
+{
+	unsigned int limit = strict ? ring - (ring >> 3) : ring;
+
+	return (limit - _MAD_BYTES_IN_LINE) / 4;
 }
 
 static unsigned int _mhal_alsa_sw_consumed(struct MStar_DMA_Reader_Struct *reader,
@@ -1484,6 +1506,11 @@ static int _mhal_alsa_dma_reader_get(int cmd, unsigned int *param)
 	//MAD_PRINT(KERN_INFO "Get parameter from PCM Playback1\n");
 
 	switch(cmd) {
+		case E_PCM_PLAYBACK_GET_MAX_WRITE_FRAMES:
+			/* Mono rounds before doubling, so stereo is the smaller ring. */
+			*param = _mhal_alsa_max_write_frames(
+				_mhal_alsa_dma_size(*param, E_STEREO, _MAD_DMA_READER_QUEUE_SIZE), true);
+			break;
 		case E_PCM_PLAYBACK_GET_BUFFER_SIZE:
 		{
 			*param = dma_reader->buffer.size;
@@ -1778,15 +1805,11 @@ static int _mhal_alsa_dma_reader_set_sample_rate(unsigned int sample_rate)
 static int _mhal_alsa_dma_reader_set_channel_mode(unsigned int channel_mode)
 {
 	struct MStar_DMA_Reader_Struct *dma_reader = &g_dma_reader;
-	unsigned int buffer_size = 0;
 	MAD_PRINT(KERN_INFO "Target channel mode is %u\n", channel_mode);
 
 	dma_reader->channel_mode = channel_mode;
-	buffer_size = ((dma_reader->sample_rate << dma_reader->channel_mode) * _MAD_DMA_READER_QUEUE_SIZE) / 1000;
-	if ((buffer_size % _MAD_BYTES_IN_LINE))
-		buffer_size += (_MAD_BYTES_IN_LINE - (buffer_size % _MAD_BYTES_IN_LINE));
-
-	dma_reader->buffer.size = (dma_reader->channel_mode == E_MONO) ? (buffer_size * 2) : buffer_size;
+	dma_reader->buffer.size = _mhal_alsa_dma_size(dma_reader->sample_rate, channel_mode,
+						     _MAD_DMA_READER_QUEUE_SIZE);
 	dma_reader->period_size = dma_reader->buffer.size >> 2;
 	dma_reader->high_threshold = dma_reader->buffer.size - (dma_reader->buffer.size >> 3);
 
@@ -1820,15 +1843,14 @@ static int _mhal_alsa_dma_reader2_init(void)
 			return -EFAULT;
 		}
 
-		/* convert Bus Address to Virtual Address */
-		if (g_pcm_dmaRdr2_base_va == 0)	{
-			g_pcm_dmaRdr2_base_va = (ptrdiff_t)ioremap_wc(audio_pcm_dmaRdr_base_ba, audio_pcm_dmaRdr_bufSz);
-			if (g_pcm_dmaRdr2_base_va == 0) {
-				MAD_PRINT(KERN_ERR "Error! fail to convert PCM Playback2 Buffer Bus Address to Virtual Address\n");
-				return -ENOMEM;
-			}
+		audio_pcm_dmaRdr_base_va = (ptrdiff_t)ioremap_wc(audio_pcm_dmaRdr_base_ba, audio_pcm_dmaRdr_bufSz);
+		if (!audio_pcm_dmaRdr_base_va) {
+			MAD_PRINT(KERN_ERR "Error! fail to convert PCM Playback2 Buffer Bus Address to Virtual Address\n");
+			return -ENOMEM;
 		}
-		audio_pcm_dmaRdr_base_va = g_pcm_dmaRdr2_base_va;
+		if (g_pcm_dmaRdr2_base_va)
+			iounmap((void *)g_pcm_dmaRdr2_base_va);
+		g_pcm_dmaRdr2_base_va = audio_pcm_dmaRdr_base_va;
 
 		dma_reader->str_mode_info.physical_addr = audio_pcm_dmaRdr_base_pa;
 		dma_reader->str_mode_info.bus_addr = audio_pcm_dmaRdr_base_ba;
@@ -2079,6 +2101,10 @@ static int _mhal_alsa_dma_reader2_get(int cmd, unsigned int *param)
 	//MAD_PRINT(KERN_INFO "Get parameter from PCM Playback2\n");
 
 	switch(cmd) {
+		case E_PCM_PLAYBACK_GET_MAX_WRITE_FRAMES:
+			*param = _mhal_alsa_max_write_frames(
+				_mhal_alsa_dma_size(*param, E_STEREO, _MAD_DMA_READER2_QUEUE_SIZE), true);
+			break;
 		case E_PCM_PLAYBACK_GET_BUFFER_SIZE:
 		{
 			*param = dma_reader->buffer.size;
@@ -2373,15 +2399,11 @@ static int _mhal_alsa_dma_reader2_set_sample_rate(unsigned int sample_rate)
 static int _mhal_alsa_dma_reader2_set_channel_mode(unsigned int channel_mode)
 {
 	struct MStar_DMA_Reader_Struct *dma_reader = &g_dma_reader2;
-	unsigned int buffer_size = 0;
 	MAD_PRINT(KERN_INFO "Target channel mode is %u\n", channel_mode);
 
 	dma_reader->channel_mode = channel_mode;
-	buffer_size = ((dma_reader->sample_rate << dma_reader->channel_mode) * _MAD_DMA_READER2_QUEUE_SIZE) / 1000;
-	if ((buffer_size % _MAD_BYTES_IN_LINE))
-		buffer_size += (_MAD_BYTES_IN_LINE - (buffer_size % _MAD_BYTES_IN_LINE));
-
-	dma_reader->buffer.size = (dma_reader->channel_mode == E_MONO) ? (buffer_size * 2) : buffer_size;
+	dma_reader->buffer.size = _mhal_alsa_dma_size(dma_reader->sample_rate, channel_mode,
+						     _MAD_DMA_READER2_QUEUE_SIZE);
 	dma_reader->period_size = dma_reader->buffer.size >> 2;
 	dma_reader->high_threshold = dma_reader->buffer.size - (dma_reader->buffer.size >> 3);
 
@@ -2643,6 +2665,9 @@ static int _mhal_alsa_pcm_playback3_get(int cmd, unsigned int *param)
 	//MAD_PRINT(KERN_INFO "Get parameter from PCM Playback3\n");
 
 	switch(cmd) {
+		case E_PCM_PLAYBACK_GET_MAX_WRITE_FRAMES:
+			*param = _mhal_alsa_max_write_frames(_MAD_PCM_PLAYBACK3_BUF_SIZE, false);
+			break;
 		case E_PCM_PLAYBACK_GET_BUFFER_SIZE:
 		{
 			*param = pcm_playback->buffer.size;
@@ -2935,7 +2960,7 @@ static int _mhal_alsa_pcm_playback3_set_channel_mode(unsigned int channel_mode)
 	MAD_PRINT(KERN_INFO "Target channel mode is %u %d\n", channel_mode, pcm_playback->sample_rate);
 
 	pcm_playback->channel_mode = channel_mode;
-	buffer_size = _MAD_PCM_PLAYBACK3_TOTAL_BUF_SIZE >> 1;
+	buffer_size = _MAD_PCM_PLAYBACK3_BUF_SIZE;
 	pcm_playback->period_size = buffer_size >> 2;
 	pcm_playback->buffer.size = buffer_size;
 	pcm_playback->high_threshold = pcm_playback->buffer.size - (pcm_playback->buffer.size >> 3);
@@ -3188,6 +3213,9 @@ static int _mhal_alsa_pcm_playback4_get(int cmd, unsigned int *param)
 	//MAD_PRINT(KERN_INFO "Get parameter from PCM Playback4\n");
 
 	switch(cmd) {
+		case E_PCM_PLAYBACK_GET_MAX_WRITE_FRAMES:
+			*param = _mhal_alsa_max_write_frames(_MAD_PCM_PLAYBACK4_BUF_SIZE, false);
+			break;
 		case E_PCM_PLAYBACK_GET_BUFFER_SIZE:
 		{
 			*param = pcm_playback->buffer.size;
@@ -3394,7 +3422,7 @@ static int _mhal_alsa_pcm_playback4_set_channel_mode(unsigned int channel_mode)
 	MAD_PRINT(KERN_INFO "Target channel mode is %u %d\n", channel_mode, pcm_playback->sample_rate);
 
 	pcm_playback->channel_mode = channel_mode;
-	buffer_size = _MAD_PCM_PLAYBACK4_TOTAL_BUF_SIZE >> 1;
+	buffer_size = _MAD_PCM_PLAYBACK4_BUF_SIZE;
 	pcm_playback->period_size = buffer_size >> 2;
 	pcm_playback->buffer.size = buffer_size;
 	pcm_playback->high_threshold = pcm_playback->buffer.size - (pcm_playback->buffer.size >> 3);
@@ -3657,6 +3685,9 @@ static int _mhal_alsa_pcm_playback7_get(int cmd, unsigned int *param)
 	//MAD_PRINT(KERN_INFO "Get parameter from PCM Playback7\n");
 
 	switch(cmd) {
+		case E_PCM_PLAYBACK_GET_MAX_WRITE_FRAMES:
+			*param = _mhal_alsa_max_write_frames(_MAD_PCM_PLAYBACK7_BUF_SIZE, false);
+			break;
 		case E_PCM_PLAYBACK_GET_BUFFER_SIZE:
 		{
 			*param = pcm_playback->buffer.size;
@@ -3887,7 +3918,7 @@ static int _mhal_alsa_pcm_playback7_set_channel_mode(unsigned int channel_mode)
 	MAD_PRINT(KERN_INFO "Target channel mode is %u %d\n", channel_mode, pcm_playback->sample_rate);
 
 	pcm_playback->channel_mode = channel_mode;
-	buffer_size = _MAD_PCM_PLAYBACK7_TOTAL_BUF_SIZE >> 1;
+	buffer_size = _MAD_PCM_PLAYBACK7_BUF_SIZE;
 	pcm_playback->period_size = buffer_size >> 2;
 	pcm_playback->buffer.size = buffer_size;
 	pcm_playback->high_threshold = pcm_playback->buffer.size - (pcm_playback->buffer.size >> 3);

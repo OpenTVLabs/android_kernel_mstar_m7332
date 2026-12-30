@@ -1165,6 +1165,22 @@ static int _mdrv_alsa_playback_prepare(struct snd_pcm_substream *substream)
 
 	mutex_lock(&madchip_runtime->mutex_lock);
 
+	/* Only prepare has refreshed f_flags. A nonblocking copy must fit
+	 * the entire ALSA buffer in one write to the newly configured ring.
+	 */
+	if (IS_ENABLED(CONFIG_MSTAR_M7332) && (substream->f_flags & O_NONBLOCK) &&
+	    madchip_runtime->ops.get && runtime->access == SNDRV_PCM_ACCESS_RW_INTERLEAVED) {
+		unsigned int max_frames = runtime->rate;
+
+		err = madchip_runtime->ops.get(E_PCM_PLAYBACK_GET_MAX_WRITE_FRAMES, &max_frames);
+		if (err)
+			goto out;
+		if (runtime->buffer_size > max_frames) {
+			err = -EINVAL;
+			goto out;
+		}
+	}
+
 	if (madchip_runtime->ops.get) {
 		madchip_runtime->device_status = MAD_FALSE;
 		err = madchip_runtime->ops.get(E_PCM_PLAYBACK_GET_DEVICE_STATUS, &madchip_runtime->device_status);
@@ -1181,6 +1197,19 @@ static int _mdrv_alsa_playback_prepare(struct snd_pcm_substream *substream)
 	}
 	else {
 		madchip_runtime->device_status = MAD_TRUE;
+	}
+
+	if (madchip_runtime->runtime_status == E_START) {
+		if (madchip_runtime->ops.stop) {
+			err = madchip_runtime->ops.stop();
+			if (err)
+				goto out;
+			mdelay(2);
+		}
+		if (IS_ENABLED(CONFIG_MSTAR_M7332) &&
+		    (madchip_runtime->sample_rate != runtime->rate ||
+		     madchip_runtime->channel_mode != runtime->channels))
+			madchip_runtime->runtime_status = E_STOP;
 	}
 
 	if (madchip_runtime->runtime_status != E_START) {
@@ -1202,13 +1231,6 @@ static int _mdrv_alsa_playback_prepare(struct snd_pcm_substream *substream)
 
 		err = _mdrv_alsa_start_engine(madchip_runtime, true);
 	} else {
-		/* Reset an already open engine before preparing another stream. */
-		if (madchip_runtime->ops.stop) {
-			err = madchip_runtime->ops.stop();
-			if (err)
-				goto out;
-			mdelay(2);
-		}
 		err = _mdrv_alsa_start_engine(madchip_runtime, false);
 	}
 out:
@@ -1629,6 +1651,8 @@ static int _mdrv_alsa_playback_resume(struct MStar_Runtime_Struct *playback_runt
 		return -EINVAL;
 
 	mutex_lock(&madchip_runtime->mutex_lock);
+	if (madchip_runtime->runtime_status == E_START)
+		goto out;
 	if (madchip_runtime->runtime_status == E_STOP ||
 	    !madchip_runtime->active_substreams) {
 		err = -EINVAL;
