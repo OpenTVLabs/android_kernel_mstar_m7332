@@ -458,27 +458,43 @@ static int _MDrv_MPOOL_MMap(struct file *filp, struct vm_area_struct *vma)
 	MMAP_FileData *mmapData = filp->private_data;
 	u32 miu0_len = 0x10000000;
 	unsigned long BUS_BASE = 0;
-	bool cow;
 	bool invalid = false;
 	unsigned int pages = 0;
 	int stop = 0;
 
 	mutex_lock(&mpool_iomap_mutex);
+	/* vm_insert_pfn() would BUG on a private writable mapping. */
+	if (is_cow_mapping(vma->vm_flags) ||
+	    (!mmapData->setflag && !mmapData->mpool_size)) {
+		mutex_unlock(&mpool_iomap_mutex);
+		return -EINVAL;
+	}
 	if(!mmapData->setflag)
 		vma->vm_pgoff = mmapData->mpool_base >> PAGE_SHIFT;
 	else
 	{
 #if defined(CONFIG_ARM) || defined(CONFIG_ARM64)
-		if(mmapData->mmap_miusel == 0)
+		switch (mmapData->mmap_miusel) {
+		case 0:
 			vma->vm_pgoff = (mmapData->mmap_offset + ARM_MIU0_BASE_ADDR) >> PAGE_SHIFT;
-		else if(mmapData->mmap_miusel == 1)
+			BUS_BASE = ARM_MIU0_BUS_BASE;
+			break;
+		case 1:
 			vma->vm_pgoff = (mmapData->mmap_offset + ARM_MIU1_BASE_ADDR) >> PAGE_SHIFT;
-		else if(mmapData->mmap_miusel == 2)
+			BUS_BASE = ARM_MIU1_BUS_BASE;
+			break;
+		case 2:
 			vma->vm_pgoff = (mmapData->mmap_offset + ARM_MIU2_BASE_ADDR) >> PAGE_SHIFT;
-		else if(mmapData->mmap_miusel == 3)
+			BUS_BASE = ARM_MIU2_BUS_BASE;
+			break;
+		case 3:
 			vma->vm_pgoff = (mmapData->mmap_offset + ARM_MIU3_BASE_ADDR) >> PAGE_SHIFT;
-		else
-		panic("miu%d not support\n",mmapData->mmap_miusel);
+			BUS_BASE = ARM_MIU3_BUS_BASE;
+			break;
+		default:
+			mutex_unlock(&mpool_iomap_mutex);
+			return -EINVAL;
+		}
 #endif
     }
 
@@ -534,35 +550,6 @@ static int _MDrv_MPOOL_MMap(struct file *filp, struct vm_area_struct *vma)
 
 	if(mmapData->setflag)
 	{
-		if(mmapData->mmap_miusel == 0)
-		{
-#if defined(CONFIG_ARM) || defined(CONFIG_ARM64)
-			BUS_BASE = ARM_MIU0_BUS_BASE;
-#endif
-		}
-		else if(mmapData->mmap_miusel == 1)
-		{
-#if defined(CONFIG_ARM) || defined(CONFIG_ARM64)
-			BUS_BASE = ARM_MIU1_BUS_BASE;
-#endif
-		}
-		else if(mmapData->mmap_miusel == 2)
-		{
-#if defined(CONFIG_ARM) || defined(CONFIG_ARM64)
-			BUS_BASE = ARM_MIU2_BUS_BASE;
-#endif
-		}
-		else if(mmapData->mmap_miusel == 3)
-		{
-#if defined(CONFIG_ARM) || defined(CONFIG_ARM64)
-			BUS_BASE = ARM_MIU3_BUS_BASE;
-#endif
-		}
-		else
-		{
-			panic("miu%d not support\n",mmapData->mmap_miusel);
-		}
-
 		// set page_fault handler
 		vma->vm_ops = &mpool_vm_ops;
 		vma->vm_private_data = (void *)(BUS_BASE + mmapData->mmap_offset);
@@ -581,17 +568,12 @@ static int _MDrv_MPOOL_MMap(struct file *filp, struct vm_area_struct *vma)
 		}
 		mmaped_ba_end = mapped_ba_start + map_size;
 
-		/* vm_insert_pfn() would BUG on a private writable mapping. */
-		cow = is_cow_mapping(vma->vm_flags);
 		if (invalid || !mpool_range_source(mapped_ba_start, mmaped_ba_end)) {
 			mutex_unlock(&mpool_iomap_mutex);
 			return -EINVAL;
 		}
-		pages = 0;
-		stop = 0;
-		if (!cow)
-			pages = mpool_map_pages(vma, vma->vm_start, mapped_ba_start >> PAGE_SHIFT,
-						map_size, &stop);
+		pages = mpool_map_pages(vma, vma->vm_start, mapped_ba_start >> PAGE_SHIFT,
+					map_size, &stop);
 	}
 	else
 	{
@@ -632,17 +614,14 @@ static int _MDrv_MPOOL_MMap(struct file *filp, struct vm_area_struct *vma)
 			u32MIU1_MapSize = mmapData->mpool_size;
 		}
 
-		/* vm_insert_pfn() would BUG on a private writable mapping. */
-		if (!is_cow_mapping(vma->vm_flags)) {
-			if (u32MIU0_MapSize)
-				pages = mpool_map_pages(vma, vma->vm_start + mmapData->mpool_base,
-							u32MIU0_MapStart >> PAGE_SHIFT, u32MIU0_MapSize, &stop);
+		if (u32MIU0_MapSize)
+			pages = mpool_map_pages(vma, vma->vm_start + mmapData->mpool_base,
+						u32MIU0_MapStart >> PAGE_SHIFT, u32MIU0_MapSize, &stop);
 #if defined(CONFIG_ARM) || defined(CONFIG_ARM64)
-			if (!stop && u32MIU1_MapSize)
-				pages += mpool_map_pages(vma, vma->vm_start + u32MIU0_MapSize,
-							 ARM_MIU1_BUS_BASE >> PAGE_SHIFT, u32MIU1_MapSize, &stop);
+		if (!stop && u32MIU1_MapSize)
+			pages += mpool_map_pages(vma, vma->vm_start + u32MIU0_MapSize,
+						 ARM_MIU1_BUS_BASE >> PAGE_SHIFT, u32MIU1_MapSize, &stop);
 #endif
-		}
 	}
 
 	mutex_unlock(&mpool_iomap_mutex);

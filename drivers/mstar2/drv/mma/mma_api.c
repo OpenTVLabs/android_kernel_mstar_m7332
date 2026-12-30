@@ -61,6 +61,7 @@
 #include <linux/fdtable.h>
 #include <linux/fs.h>
 #include <linux/dnotify.h>
+#include <linux/dma-buf.h>
 #include <linux/ion.h>
 #include <linux/mmzone.h>
 
@@ -586,30 +587,32 @@ EXPORT_SYMBOL(mma_dmabuf_put);
 
 void* mma_map(int dmabuf_fd, bool cached, u32 offset, u32 size)
 {
-    void* vaddr;
-	unsigned long page_offset = offset >> PAGE_SHIFT;
+    void* vaddr = NULL;
     struct mma_buf_handle *handle;
     struct dma_buf *db = dma_buf_get(dmabuf_fd);
-    CHECK_POINTER(db, -1);
-    dma_buf_put(db); //dereference count
+    CHECK_POINTER(db, NULL);
 
-    handle = (struct mma_buf_handle*)db->priv;
-    CHECK_POINTER(handle, -1);
+    if (!__is_mma_dmabuf(db))
+        goto out;
+    handle = db->priv;
+    if (IS_ERR_OR_NULL(handle) || IS_ERR_OR_NULL(handle->db_ion))
+        goto out;
 
-    if(handle->kvaddr){
-        handle->kmap_cnt ++;
-        MMA_DEBUG("fd=%d,addr=0x%llx ,offset=0x%x,size=0x%x, cached=%d,va=%lx\n",
-			dmabuf_fd,handle->addr,offset,size, cached, (unsigned long)handle->kvaddr);
-        return handle->kvaddr;
+    vaddr = handle->kvaddr;
+    if (vaddr) {
+        handle->kmap_cnt++;
+    } else {
+        ion_set_buffer_cached(handle->db_ion, cached);
+        vaddr = __mma_kmap_internel(db, offset, size);
+        if (!vaddr)
+            goto out;
+        handle->kvaddr = vaddr;
+        handle->kmap_cnt = 1;
     }
-
-    __mma_set_cache_flag(dmabuf_fd, cached);
-
-    vaddr = __mma_kmap_internel(db, offset, size);
-    handle->kvaddr = vaddr;
-    handle->kmap_cnt = 1;
     MMA_DEBUG("fd=%d,addr=0x%llx ,offset=0x%x,size=0x%x, cached=%d,va=%lx\n",
 		dmabuf_fd,handle->addr,offset,size, cached, (unsigned long)handle->kvaddr);
+out:
+    dma_buf_put(db);
     return vaddr;
 }
 EXPORT_SYMBOL(mma_map);
@@ -669,6 +672,7 @@ int mma_unmap (void* vaddr, u32 size)
     int ret;
 	struct mma_buf_handle* handle;
 
+    CHECK_POINTER(vaddr, -EINVAL);
     handle = __mma_find_buf_handle(vaddr);
     CHECK_POINTER(handle, -EINVAL);
     MMA_DEBUG("addr=0x%llx ,va=%lx\n", handle->addr, (unsigned long)vaddr);

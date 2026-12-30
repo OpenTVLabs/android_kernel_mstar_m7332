@@ -670,6 +670,7 @@ U32 eMMC_FCIE_Reset(void)
 {
     U16 u16Cnt;
     U16 u16_clk = g_eMMCDrv.u16_ClkRegVal;
+    U32 u32_err = eMMC_ST_SUCCESS;
 
     //eMMC_debug(1, 1, "eMMC_FCIE_Reset()\n");
 
@@ -680,32 +681,36 @@ U32 eMMC_FCIE_Reset(void)
     REG_FCIE_CLRBIT(FCIE_RST, BIT_FCIE_SOFT_RST_n); /* active low */
 
     u16Cnt = 0;
-    while(1)
+    while((REG_FCIE(FCIE_RST)&BIT_RST_STS_MASK)!=BIT_RST_STS_MASK) // reset success
     {
-        if((REG_FCIE(FCIE_RST)&BIT_RST_STS_MASK)==BIT_RST_STS_MASK) // reset success
+        if(u16Cnt++>=0x1000)
+        {
+            u32_err = eMMC_ST_ERR_FCIE_NO_CLK;
             break;
+        }
 
         eMMC_hw_timer_delay(HW_TIMER_DELAY_1us);
-
-        if(u16Cnt++>=1000)
-            eMMC_debug(1, 0, "eMMC Err: FCIE reset fail!\n");
     }
 
     REG_FCIE_SETBIT(FCIE_RST, BIT_FCIE_SOFT_RST_n);
     u16Cnt = 0;
-    while(1)
+    while((REG_FCIE(FCIE_RST)&BIT_RST_STS_MASK)!=0) // reset success
     {
-        if((REG_FCIE(FCIE_RST)&BIT_RST_STS_MASK)==0) // reset success
+        if(u16Cnt++>=0x1000)
+        {
+            u32_err = eMMC_ST_ERR_FCIE_NO_CLK;
             break;
+        }
 
         eMMC_hw_timer_delay(HW_TIMER_DELAY_1us);
-
-        if(u16Cnt++>=1000)
-            eMMC_debug(1, 0, "eMMC Err: FCIE reset fail2!\n");
     }
 
     eMMC_clock_setting(u16_clk);
-    return 0;
+
+    if(u32_err)
+        eMMC_debug(1, 0, "eMMC Err: FCIE reset fail!\n");
+
+    return u32_err;
 
 	#if 0
 	U16 u16Reg, u16Cnt;
@@ -811,7 +816,6 @@ U32 eMMC_FCIE_Init(void)
 		u32_err = eMMC_FCIE_Reset();
 		if(eMMC_ST_SUCCESS != u32_err){
 			eMMC_debug(eMMC_DEBUG_LEVEL_ERROR,1,"eMMC Err: reset fail\n");
-			eMMC_FCIE_ErrHandler_Stop();
 			return u32_err;
 		}
 	}
@@ -821,7 +825,6 @@ U32 eMMC_FCIE_Init(void)
 	u32_err = eMMC_FCIE_Reset();
 	if(eMMC_ST_SUCCESS != u32_err){
 		eMMC_debug(eMMC_DEBUG_LEVEL_ERROR,1,"eMMC Err: reset fail: %Xh\n", u32_err);
-		eMMC_FCIE_ErrHandler_Stop();
 		return u32_err;
 	}
 

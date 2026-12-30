@@ -4154,7 +4154,7 @@ static void MDev_EMAC_Force_Speed(struct net_device *dev)
 #endif
 }
 
-static u32 MDev_EMAC_HW_Reg_init(struct net_device *dev)
+static int MDev_EMAC_HW_Reg_init(struct net_device *dev)
 {
     struct EMAC_private *LocPtr = (struct EMAC_private*) netdev_priv(dev);
     u32 word_ETH_CFG = 0x00000800UL;
@@ -4179,7 +4179,7 @@ static u32 MDev_EMAC_HW_Reg_init(struct net_device *dev)
         MHal_EMAC_Write_Network_config_register2(CONFIG2_VAL);
 
         if (MDev_EMAC_ScanPhyAddr(dev) < 0)
-            return -1;
+            return -ENODEV;
 
 #ifdef CONFIG_MSTAR_ARM_BD_FPGA
         MDev_EMAC_Force_Speed(dev);
@@ -4314,12 +4314,12 @@ static u32 MDev_EMAC_HW_Reg_init(struct net_device *dev)
 extern phys_addr_t memblock_start_of_DRAM(void);
 extern phys_addr_t memblock_size_of_first_region(void);
 
-static phys_addr_t MDev_EMAC_MemInit(struct net_device *dev)
+static void __iomem *MDev_EMAC_MemInit(struct net_device *dev)
 {
     struct EMAC_private *LocPtr =(struct EMAC_private *) netdev_priv(dev);
     phys_addr_t alloRAM_PA_BASE;
     phys_addr_t alloRAM_SIZE;
-    phys_addr_t *alloRAM_VA_BASE;
+    void __iomem *alloRAM_VA_BASE;
 
     get_boot_mem_info(EMAC_MEM, &alloRAM_PA_BASE, &alloRAM_SIZE);
 
@@ -4327,11 +4327,11 @@ static phys_addr_t MDev_EMAC_MemInit(struct net_device *dev)
     alloRAM_PA_BASE = memblock_start_of_DRAM() + memblock_size_of_first_region();
 #endif
 
-    alloRAM_VA_BASE = (phys_addr_t *)ioremap_wc(alloRAM_PA_BASE, alloRAM_SIZE); //map buncing buffer from PA to VA
+    alloRAM_VA_BASE = ioremap_wc(alloRAM_PA_BASE, alloRAM_SIZE);
 
     EMAC_DBG("alloRAM_VA_BASE = 0x%zx alloRAM_PA_BASE= 0x%zx  alloRAM_SIZE= 0x%zx\n", (size_t)alloRAM_VA_BASE, (size_t)alloRAM_PA_BASE, (size_t)alloRAM_SIZE);
     if (!alloRAM_VA_BASE)
-        return 0;
+        return NULL;
 
     memset((phys_addr_t *)alloRAM_VA_BASE,0x00UL,alloRAM_SIZE);
 
@@ -4410,7 +4410,7 @@ static phys_addr_t MDev_EMAC_MemInit(struct net_device *dev)
     LocPtr->ThisBCE.rcv_bcast   = 1;
     LocPtr->ThisBCE.speed       = EMAC_SPEED_100;
     LocPtr->ThisBCE.connected   = 0;
-    return (phys_addr_t)alloRAM_VA_BASE;
+    return alloRAM_VA_BASE;
 }
 
 //-------------------------------------------------------------------------------------------------
@@ -5110,6 +5110,8 @@ static int MDev_EMAC_init(struct platform_device *pdev)
 {
     struct EMAC_private *LocPtr;
     struct device_node *np = NULL;
+    void __iomem *ram;
+    int ret;
 
     if(emac_dev)
         return -1;
@@ -5160,19 +5162,22 @@ static int MDev_EMAC_init(struct platform_device *pdev)
     }
 #endif /* CONFIG_EMAC_TR_PN_SWAP */
 
-    if(MDev_EMAC_MemInit(emac_dev) == 0)
+    ram = MDev_EMAC_MemInit(emac_dev);
+    if (!ram)
     {
         EMAC_DBG("Memery init fail!!\n");
-        goto end;
+        ret = -ENOMEM;
+        goto err_netdev;
     }
 
     LocPtr->rx_ring_entry_number = RX_DESC_NUMBER;
     LocPtr->tx_ring_entry_number = TX_BUFF_ENTRY_NUMBER;
 
-    if (MDev_EMAC_HW_Reg_init(emac_dev) < 0)
+    ret = MDev_EMAC_HW_Reg_init(emac_dev);
+    if (ret)
     {
         EMAC_DBG("Hardware Register init fail!!\n");
-        goto end;
+        goto err_hw;
     }
 
     //Support for ethtool //
@@ -5186,8 +5191,9 @@ static int MDev_EMAC_init(struct platform_device *pdev)
 
     //Install the interrupt handler //
     //Notes: Modify linux/kernel/irq/manage.c  /* interrupt.h */
-    if (request_irq(emac_dev->irq, MDev_EMAC_interrupt, SA_INTERRUPT, emac_dev->name, emac_dev))
-        goto end;
+    ret = request_irq(emac_dev->irq, MDev_EMAC_interrupt, SA_INTERRUPT, emac_dev->name, emac_dev);
+    if (ret)
+        goto err_stats;
 
 #if defined(CONFIG_MP_PLATFORM_GIC_SET_MULTIPLE_CPUS) && defined(CONFIG_MP_PLATFORM_INT_1_to_1_SPI)
     irq_set_affinity_hint(emac_dev->irq, cpu_online_mask);
@@ -5219,15 +5225,34 @@ static int MDev_EMAC_init(struct platform_device *pdev)
     LocPtr->TX_free_timer.expires = jiffies + (EMAC_CHECK_LINK_TIME / 1000000);
 #endif
 
-    register_reboot_notifier(&_MDev_EMAC_reboot_notifier);
+    ret = register_reboot_notifier(&_MDev_EMAC_reboot_notifier);
+    if (ret)
+        goto err_timers;
 
-    return register_netdev (emac_dev);
+    ret = register_netdev(emac_dev);
+    if (!ret)
+        return 0;
 
-end:
-    free_netdev(emac_dev);
-    emac_dev = 0;
+    unregister_reboot_notifier(&_MDev_EMAC_reboot_notifier);
+err_timers:
+#ifdef TX_ZERO_COPY
+    del_timer_sync(&LocPtr->TX_free_timer);
+#endif
+    del_timer_sync(&LocPtr->Link_timer);
+#if defined(CONFIG_MP_PLATFORM_GIC_SET_MULTIPLE_CPUS) && defined(CONFIG_MP_PLATFORM_INT_1_to_1_SPI)
+    irq_set_affinity_hint(emac_dev->irq, NULL);
+#endif
+    free_irq(emac_dev->irq, emac_dev);
+err_stats:
+    memset(mstar_emac_stats, 0, sizeof(mstar_emac_stats));
+err_hw:
+    MHal_EMAC_Power_Off_Clk();
+    iounmap(ram);
+err_netdev:
+    emac_dev = NULL;
+    free_netdev(LocPtr->dev);
     EMAC_DBG( KERN_ERR "Init EMAC error!\n" );
-    return -1;
+    return ret;
 }
 //-------------------------------------------------------------------------------------------------
 // EMAC exit module

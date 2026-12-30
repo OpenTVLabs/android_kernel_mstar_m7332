@@ -64,6 +64,7 @@
 //  Include files
 //-------------------------------------------------------------------------------------------------
 #include <linux/irq.h>
+#include <linux/spinlock.h>
 #include <linux/printk.h>
 #include <linux/slab.h>
 #include "MsTypes.h"
@@ -144,8 +145,16 @@ static ptrdiff_t _gMIU_MapBase;
 #define _gPM_MapBase mstar_pm_base
 #endif
 
-static MS_BOOL IDEnables[MIU_MAX_DEVICE][MIU_MAX_PROTECT_BLOCK][MIU_MAX_PROTECT_ID_NUM];
-static MS_U32 IDs[MIU_MAX_DEVICE][MIU_MAX_PROTECT_ID_GROUP_NUM][MIU_MAX_PROTECT_ID_NUM];
+static DEFINE_SPINLOCK(miu_protect_lock);
+static bool cma7_reserved;
+static struct {
+    bool owned;
+    MS_U8 group, id;
+    MS_U32 start, end, saved_start, saved_end;
+} adc;
+
+#define ADC_ID_REG (MIU_PROTECT0_GROUP1_ID0 + 15)
+#define ADC_CLIENT 0x7f
 MS_U32 ProtectGroupSelect[MIU_MAX_DEVICE][MIU_MAX_PROTECT_BLOCK] = {{0,0,0,0,0,0,0,0}};
 MS_U32 ProtectAddr[MIU_MAX_DEVICE][MIU_MAX_PROTECT_BLOCK][MIU_PROTECT_START_END];   //MIU_PROTECT_START_END : 0->start, 1->end
 
@@ -196,7 +205,7 @@ static MS_S16 HAL_MIU_GetClientInfo(MS_U8 u8MiuDev, eMIUClientID eClientID)
         return (-1);
     }
 
-    if(eClientID == MIU_CLIENT_DUMMY)
+    if((MS_U32)eClientID >= MIU_CLIENT_MAX_NUMBER || eClientID == MIU_CLIENT_DUMMY)
     {
         MIU_DEBUG_LOG(KERN_ERR, E_MIU_DBGLV_ERR, "Not support client ID:%u!\n", eClientID);
         return (-1);
@@ -380,16 +389,6 @@ MS_BOOL HAL_MIU_GetSWClientInfo(MS_U8 u8MiuDev, MS_U64 *pu64HWClientID, MS_U32 u
     return TRUE;
 }
 
-static void HAL_MIU_SetProtectID(MS_U32 u32Reg, MS_U8 u8MiuDev, MS_U32 u32ClientID)
-{
-    MS_S16 sVal = HAL_MIU_GetClientInfo(u8MiuDev, (eMIUClientID)u32ClientID);
-
-    if (0 > sVal)
-        sVal = 0;
-
-    HAL_MIU_WriteByte(u32Reg, sVal & 0xFF);
-}
-
 static MS_BOOL HAL_MIU_WriteRegBit(MS_U32 u32RegAddr, MS_U8 u8Mask, MS_BOOL bEnable)
 {
     MS_U8 u8Val = HAL_MIU_ReadByte(u32RegAddr);
@@ -422,276 +421,68 @@ static MS_BOOL HAL_MIU_CheckProtectID_KernelProtect(MS_U32 *pu32ProtectId)
     return bisKernellist;
 }
 
-static MS_U8 HAL_MIU_SelIDGroup(MS_U8 u8MiuSel, MS_U8 u8Blockx, MS_U32 *pu32ProtectId, MS_BOOL bisKernellist)
+/* The live masks also cover firmware clients absent from clientTbl. */
+static MS_U16 miu_group_users(MS_U8 group, MS_U8 except)
 {
-    MS_BOOL bprotectgroup;
-    MS_U32 u32ID;
-    MS_U32 u32SelIdGroup;
-    MS_U32 u32IdIndex;
-    MS_U32 u32index;
-    MS_U8  u8isfound0, u8isfound1;
+    MS_U8 groups = HAL_MIU_ReadByte(MIU_PROTECT_GROUP_SEL);
+    MS_U8 enabled = HAL_MIU_ReadByte(MIU_PROTECT_EN);
+    MS_U16 used = 0;
+    int i;
 
-    //if it is kernel protect, Select Group 0 for kernel protect
-    if(bisKernellist == TRUE)
-        return E_MIU_ID_GROUP_0;
-
-    //if it is not kernel protect, select which protect group
-    for(u32SelIdGroup = 0; u32SelIdGroup < MIU_MAX_PROTECT_ID_GROUP_NUM; u32SelIdGroup++)
-    {
-        bprotectgroup = TRUE;
-        for(u32IdIndex = 0; u32IdIndex < MIU_MAX_PROTECT_ID_NUM; u32IdIndex++)
-        {
-            u32ID = pu32ProtectId[u32IdIndex];
-
-            if(u32ID == 0)
-                continue;
-
-            u8isfound0 = FALSE;
-            //check if repeat
-            for(u32index = 0; u32index < MIU_MAX_PROTECT_ID_NUM; u32index++)
-            {
-                if(HAL_MIU_GetClientInfo(u8MiuSel,IDs[u8MiuSel][u32SelIdGroup][u32index]) == HAL_MIU_GetClientInfo(u8MiuSel,u32ID))
-                {
-                    u8isfound0 = TRUE;
-                    break;
-                }
-            }
-            //check if protect list overflow
-            if(u8isfound0 != TRUE)
-            {
-                u8isfound1 = FALSE;
-                for(u32index = 0; u32index < MIU_MAX_PROTECT_ID_NUM; u32index++)
-                {
-                    if(IDs[u8MiuSel][u32SelIdGroup][u32index] == 0)
-                    {
-                        u8isfound1 = TRUE;
-                        break;
-                    }
-                }
-                //ID overflow
-                if(u8isfound1 == FALSE)
-                {
-                    //this protect group can not protect all protect id
-                    bprotectgroup = FALSE;
-                    break;
-                }
-            }
-        }
-        if(bprotectgroup)
-        {
-            return u32SelIdGroup;
-        }
-    }
-    MIU_DEBUG_LOG(KERN_ERR, E_MIU_DBGLV_ERR, " Err: No protect ID group can use.\n");
-    return E_MIU_ID_GROUP_NONE;
+    for (i = 0; i < MIU_MAX_PROTECT_BLOCK; i++)
+        if (i != except && (enabled & (1 << i)) && ((groups >> i) & 1) == group)
+            used |= HAL_MIU_Read2Byte(MIU_PROTECT0_ID_ENABLE + i * 2);
+    return used;
 }
 
-static MS_BOOL HAL_MIU_SetGroupID(MS_U8 u8MiuSel, MS_U8 u8Blockx, MS_U32 *pu32ProtectId, MS_U32 u32RegAddr, MS_U32 u32RegAddrG1, MS_U32 u32RegAddrIDenable, MS_U32 u32SelIdGroup, MS_BOOL bisKernellist)
+static bool miu_plan_ids(MS_U32 *clients, MS_U32 base, MS_U16 used,
+                         MS_U8 *ids, MS_U16 *mask)
 {
-    MS_U8 u8isfound0, u8isfound1;
-    MS_U16 u16idenable;
-    MS_U32 u32ID, u32RegID;
-    MS_U32 u32index0, u32index1;
-    static MS_U32 IDs_tmp[MIU_MAX_PROTECT_ID_NUM];
+    int i, j, id, free_slot;
+    int count = MIU_MAX_PROTECT_ID_NUM;
 
-    switch(u32SelIdGroup)
-    {
-        case E_MIU_ID_GROUP_0:
-            u32RegID = u32RegAddr;
-            break;
-        case E_MIU_ID_GROUP_1:
-            u32RegID = u32RegAddrG1;
-            break;
-        default:
-            return FALSE;
-    }
+    if (adc.owned && base == MIU_PROTECT0_GROUP1_ID0)
+        count--;
+    *mask = 0;
+    for (i = 0; i < count; i++)
+        if (used & (1 << i))
+            ids[i] = HAL_MIU_ReadByte(base + i);
 
-    if(bisKernellist == TRUE)
-    {
-        for(u32index0 = 0; u32index0 < MIU_MAX_PROTECT_ID_NUM; u32index0++)
-        {
-            IDs_tmp[u32index0] = IDs[u8MiuSel][u32SelIdGroup][u32index0];
-
-            //reset IDenables for protect u8Blockx
-            IDEnables[u8MiuSel][u8Blockx][u32index0] = 0;
-
-            u32ID = pu32ProtectId[u32index0];
-
-            //Unused ID
-            if(u32ID == 0 || HAL_MIU_GetClientInfo(u8MiuSel, (eMIUClientID)u32ID) <= 0)
-                continue;
-            IDs[u8MiuSel][u32SelIdGroup][u32index0] = u32ID;
-            IDEnables[u8MiuSel][u8Blockx][u32index0] = 1;
-        }
-        for(u32index0 = 0; u32index0 < MIU_MAX_PROTECT_ID_NUM; u32index0++)
-        {
-            u8isfound0 = FALSE;
-            for(u32index1 = 0; u32index1 < MIU_MAX_PROTECT_ID_NUM; u32index1++)
-            {
-                if(HAL_MIU_GetClientInfo(u8MiuSel,IDs[u8MiuSel][u32SelIdGroup][u32index1]) == HAL_MIU_GetClientInfo(u8MiuSel,u32ID))
-                {
-                    IDEnables[u8MiuSel][u8Blockx][u32index0] = 1;
-                    u8isfound0 = TRUE;
+    for (i = 0; i < MIU_MAX_PROTECT_ID_NUM; i++) {
+        if (!clients[i])
+            continue;
+        id = HAL_MIU_GetClientInfo(E_MIU_0, clients[i]);
+        if (id <= 0)
+            return false;
+        free_slot = count;
+        for (j = 0; j < count; j++) {
+            if ((used | *mask) & (1 << j)) {
+                if (ids[j] == id)
                     break;
-                }
-            }
-            //Need to create new ID in IDs
-            if(u8isfound0 != TRUE)
-            {
-                u8isfound1 = FALSE;
-
-                for(u32index1 = 0; u32index1 < MIU_MAX_PROTECT_ID_NUM; u32index1++)
-                {
-                    if(IDs[u8MiuSel][u32SelIdGroup][u32index1] == 0)
-                    {
-                        IDs[u8MiuSel][u32SelIdGroup][u32index1] = IDs_tmp[u32index0];
-                        IDEnables[u8MiuSel][u8Blockx][u32index1] = 1;
-                        u8isfound1 = TRUE;
-                        break;
-                    }
-                }
-
-                //ID overflow
-                if(u8isfound1 == FALSE)
-                {
-                    MIU_DEBUG_LOG(KERN_WARNING, E_MIU_DBGLV_WARNING, " MIU PROTECT WARNING: NO ENOUGH PROTECT CLIENT SPACE CAN USE!!!\n");
-                    break;
-                }
+            } else if (free_slot == count) {
+                free_slot = j;
             }
         }
+        if (j == count)
+            j = free_slot;
+        if (j == count)
+            return false;
+        ids[j] = id;
+        *mask |= 1 << j;
     }
-    else
-    {
-        //reset IDenables for protect u8Blockx
-        for(u32index0 = 0; u32index0 < MIU_MAX_PROTECT_ID_NUM; u32index0++)
-        {
-            IDEnables[u8MiuSel][u8Blockx][u32index0] = 0;
-        }
-
-        for(u32index0 = 0; u32index0 < MIU_MAX_PROTECT_ID_NUM; u32index0++)
-        {
-            u32ID = pu32ProtectId[u32index0];
-
-            //Unused ID
-            if(u32ID == 0 || HAL_MIU_GetClientInfo(u8MiuSel, (eMIUClientID)u32ID) <= 0)
-                continue;
-
-            u8isfound0 = FALSE;
-
-            for(u32index1 = 0; u32index1 < MIU_MAX_PROTECT_ID_NUM; u32index1++)
-            {
-                if(IDs[u8MiuSel][u32SelIdGroup][u32index1] == u32ID)
-                {
-                    //ID reused former setting
-                    IDEnables[u8MiuSel][u8Blockx][u32index1] = 1;
-                    u8isfound0 = TRUE;
-                    break;
-                }
-            }
-
-            //Need to create new ID in IDs
-            if(u8isfound0 != TRUE)
-            {
-                u8isfound1 = FALSE;
-
-                for(u32index1 = 0; u32index1 < MIU_MAX_PROTECT_ID_NUM; u32index1++)
-                {
-                    if(IDs[u8MiuSel][u32SelIdGroup][u32index1] == 0)
-                    {
-                        IDs[u8MiuSel][u32SelIdGroup][u32index1] = u32ID;
-                        IDEnables[u8MiuSel][u8Blockx][u32index1] = 1;
-                        u8isfound1 = TRUE;
-                        break;
-                    }
-                }
-
-                //ID overflow
-                if(u8isfound1 == FALSE)
-                    break;
-            }
-        }
-    }
-
-    u16idenable = 0;
-
-    for(u32index0 = 0; u32index0 < MIU_MAX_PROTECT_ID_NUM; u32index0++)
-    {
-        if(IDEnables[u8MiuSel][u8Blockx][u32index0] == 1)
-            u16idenable |= (1<<u32index0);
-    }
-
-    HAL_MIU_Write2Byte(u32RegAddrIDenable, u16idenable);
-
-    for(u32index0 = 0; u32index0 < MIU_MAX_PROTECT_ID_NUM; u32index0++)
-    {
-        HAL_MIU_SetProtectID(u32RegID + u32index0, u8MiuSel, IDs[u8MiuSel][u32SelIdGroup][u32index0]);
-    }
-
-    return TRUE;
+    return true;
 }
 
-static MS_BOOL HAL_MIU_ResetGroupID(MS_U8 u8MiuSel, MS_U8 u8Blockx, MS_U32 u32RegAddr, MS_U32 u32RegAddrG1, MS_U32 u32RegAddrIDenable, MS_U32 u32MiuProtectGroupSel, MS_U32 u32SelIdGroup)
+static bool miu_adc_active(void)
 {
-    MS_U8 u8isIDNoUse;
-    MS_U8 u8Data;
-    MS_U16 u16idenable;
-    MS_U32 u32RegID;
-    MS_U32 u32index0, u32index1;
-
-    switch(u32SelIdGroup)
-    {
-        case E_MIU_ID_GROUP_0:
-            u32RegID = u32RegAddr;
-            break;
-        case E_MIU_ID_GROUP_1:
-            u32RegID = u32RegAddrG1;
-            break;
-        default:
-            return FALSE;
-    }
-
-    //reset IDenables for protect u8Blockx
-    for(u32index0 = 0; u32index0 < MIU_MAX_PROTECT_ID_NUM; u32index0++)
-    {
-        IDEnables[u8MiuSel][u8Blockx][u32index0] = 0;
-    }
-
-    u16idenable = 0x0UL;
-
-    HAL_MIU_Write2Byte(u32RegAddrIDenable, u16idenable);
-
-    for(u32index0 = 0; u32index0 < MIU_MAX_PROTECT_ID_NUM; u32index0++)
-    {
-        u8isIDNoUse  = FALSE;
-
-        for(u32index1 = 0; u32index1 < MIU_MAX_PROTECT_BLOCK; u32index1++)
-        {
-            if(ProtectGroupSelect[u8MiuSel][u32index1] == u32SelIdGroup)
-            {
-                if(IDEnables[u8MiuSel][u32index1][u32index0] == 1)
-                {
-                    //protect ID is still be used
-                    u8isIDNoUse  = FALSE;
-                    break;
-                }
-                u8isIDNoUse  = TRUE;
-            }
-        }
-
-        if(u8isIDNoUse == TRUE)
-            IDs[u8MiuSel][u32SelIdGroup][u32index0] = 0;
-    }
-
-    for(u32index0 = 0; u32index0 < MIU_MAX_PROTECT_ID_NUM; u32index0++)
-    {
-        HAL_MIU_SetProtectID(u32RegID + u32index0, u8MiuSel, IDs[u8MiuSel][u32SelIdGroup][u32index0]);
-    }
-
-    u8Data = 1 << u8Blockx;
-    ProtectGroupSelect[u8MiuSel][u8Blockx] = 0;
-    HAL_MIU_WriteRegBit(u32MiuProtectGroupSel, u8Data, 0);
-
-    return TRUE;
+    return adc.owned && (HAL_MIU_ReadByte(MIU_PROTECT_EN) & BIT7) &&
+           (HAL_MIU_ReadByte(MIU_PROTECT_INVERSE) & BIT7) &&
+           (HAL_MIU_ReadByte(MIU_PROTECT_GROUP_SEL) & BIT7) &&
+           HAL_MIU_Read2Byte(MIU_PROTECT7_ID_ENABLE) == BIT15 &&
+           HAL_MIU_ReadByte(ADC_ID_REG) == ADC_CLIENT &&
+           HAL_MIU_Read4Byte(MIU_PROTECT7_START) == adc.start &&
+           HAL_MIU_Read4Byte(MIU_PROTECT7_START + 4) == adc.end &&
+           !(miu_group_users(1, E_MIU_BLOCK_7) & BIT15);
 }
 
 static void HAL_MIU_Write2BytesBit(MS_U32 u32RegOffset, MS_BOOL bEnable, MS_U16 u16Mask)
@@ -725,148 +516,42 @@ MS_U32* HAL_MIU_Kernel_GetDefaultClientID_KernelProtect(void)
 ////////////////////////////////////////////////////////////////////////////////
 MS_BOOL HAL_MIU_Kernel_ParseOccupiedResource(void)
 {
-    MS_U8  u8MiuSel;
-    MS_U8  u8Blockx;
-    MS_U8  u8ClientID;
-    MS_U8  u8ProtectGroupSel;
-    MS_U16 u16idenable;
-    MS_U32 u32index;
-    MS_U32 u32index2;
-    MS_U32 u32RegAddr;
-    MS_U32 u32RegAddrG1;
-    MS_U32 u32RegAddrStart;
-    MS_U32 u32RegAddrIDenable;
-    MS_U32 u32RegProtectGroupSel;
+    unsigned long flags;
+    MS_U8 groups;
+    int i;
 
-    for(u8MiuSel = E_MIU_0; u8MiuSel < MIU_MAX_DEVICE; u8MiuSel++)
-    {
-        for(u8Blockx = E_MIU_BLOCK_0; u8Blockx < MIU_MAX_PROTECT_BLOCK; u8Blockx++)
-        {
-            if(u8MiuSel == E_MIU_0)
-            {
-                u32RegAddr = MIU_PROTECT0_ID0;
-                u32RegAddrG1 = MIU_PROTECT0_GROUP1_ID0;
-                u32RegAddrStart = MIU_PROTECT0_START;
-                u32RegProtectGroupSel = MIU_PROTECT_GROUP_SEL;
-
-                switch (u8Blockx)
-                {
-                    case E_MIU_BLOCK_0:
-                        u32RegAddrIDenable = MIU_PROTECT0_ID_ENABLE;
-                        break;
-                    case E_MIU_BLOCK_1:
-                        u32RegAddrIDenable = MIU_PROTECT1_ID_ENABLE;
-                        break;
-                    case E_MIU_BLOCK_2:
-                        u32RegAddrIDenable = MIU_PROTECT2_ID_ENABLE;
-                        break;
-                    case E_MIU_BLOCK_3:
-                        u32RegAddrIDenable = MIU_PROTECT3_ID_ENABLE;
-                        break;
-                    case E_MIU_BLOCK_4:
-                        u32RegAddrIDenable = MIU_PROTECT4_ID_ENABLE;
-                        break;
-                    case E_MIU_BLOCK_5:
-                        u32RegAddrIDenable = MIU_PROTECT5_ID_ENABLE;
-                        break;
-                    case E_MIU_BLOCK_6:
-                        u32RegAddrIDenable = MIU_PROTECT6_ID_ENABLE;
-                        break;
-                    case E_MIU_BLOCK_7:
-                        u32RegAddrIDenable = MIU_PROTECT7_ID_ENABLE;
-                        break;
-                    default:
-                        return false;
-                }
-            }
-            else if(u8MiuSel == E_MIU_1)
-            {
-                u32RegAddr = MIU1_PROTECT0_ID0;
-                u32RegAddrG1 = MIU1_PROTECT0_GROUP1_ID0;
-                u32RegAddrStart = MIU1_PROTECT0_START;
-                u32RegProtectGroupSel = MIU1_PROTECT_GROUP_SEL;
-
-                switch (u8Blockx)
-                {
-                    case E_MIU_BLOCK_0:
-                        u32RegAddrIDenable = MIU1_PROTECT0_ID_ENABLE;
-                        break;
-                    case E_MIU_BLOCK_1:
-                        u32RegAddrIDenable = MIU1_PROTECT1_ID_ENABLE;
-                        break;
-                    case E_MIU_BLOCK_2:
-                        u32RegAddrIDenable = MIU1_PROTECT2_ID_ENABLE;
-                        break;
-                    case E_MIU_BLOCK_3:
-                        u32RegAddrIDenable = MIU1_PROTECT3_ID_ENABLE;
-                        break;
-                    case E_MIU_BLOCK_4:
-                        u32RegAddrIDenable = MIU1_PROTECT4_ID_ENABLE;
-                        break;
-                    case E_MIU_BLOCK_5:
-                        u32RegAddrIDenable = MIU1_PROTECT5_ID_ENABLE;
-                        break;
-                    case E_MIU_BLOCK_6:
-                        u32RegAddrIDenable = MIU1_PROTECT6_ID_ENABLE;
-                        break;
-                    case E_MIU_BLOCK_7:
-                        u32RegAddrIDenable = MIU1_PROTECT7_ID_ENABLE;
-                        break;
-                    default:
-                        return false;
-                }
-            }
-            else
-            {
-                MIU_DEBUG_LOG(KERN_ERR, E_MIU_DBGLV_ERR, "%s not support MIU%u!\n", __FUNCTION__, u8MiuSel );
-                return FALSE;
-            }
-
-            //ID Enables
-            u16idenable = HAL_MIU_Read2Byte(u32RegAddrIDenable);
-            for(u32index = 0; u32index < MIU_MAX_PROTECT_ID_NUM; u32index++)
-            {
-                IDEnables[u8MiuSel][u8Blockx][u32index] = ((u16idenable >> u32index) & 0x1UL)? 1: 0;
-            }
-
-            //Start address for u8Blockx
-            ProtectAddr[u8MiuSel][u8Blockx][0] = HAL_MIU_Read4Byte(u32RegAddrStart + u8Blockx * 0x8);
-            //End address for u8Blockx
-            ProtectAddr[u8MiuSel][u8Blockx][1] = HAL_MIU_Read4Byte(u32RegAddrStart + u8Blockx * 0x8 + 0x4);
-        }//for(u8Blockx = E_MIU_BLOCK_0; u8Blockx < E_MIU_BLOCK_NUM; u8Blockx++)
-
-        //IDs
-        for(u32index = 0; u32index < MIU_MAX_PROTECT_ID_NUM; u32index++)
-        {
-            u8ClientID = HAL_MIU_ReadByte(u32RegAddr + u32index);
-            for(u32index2 = 0; u32index2 < MIU_CLIENT_MAX_NUMBER; u32index2++)
-            {
-                if( clientTbl[u8MiuSel][u32index2] == u8ClientID )
-                {
-                    IDs[u8MiuSel][0][u32index] = u32index2;
-                    break;
-                }
-            }
-            u8ClientID = HAL_MIU_ReadByte(u32RegAddrG1 + u32index);
-            for(u32index2 = 0; u32index2 < MIU_CLIENT_MAX_NUMBER; u32index2++)
-            {
-                if( clientTbl[u8MiuSel][u32index2] == u8ClientID )
-                {
-                    IDs[u8MiuSel][1][u32index] = u32index2;
-                    break;
-                }
-            }
-        }
-
-        //ID Group Selects
-        u8ProtectGroupSel = HAL_MIU_ReadByte(u32RegProtectGroupSel);
-        for(u8Blockx = E_MIU_BLOCK_0; u8Blockx < E_MIU_BLOCK_NUM; u8Blockx++)
-        {
-            ProtectGroupSelect[u8MiuSel][u8Blockx] = ( (u8ProtectGroupSel >> u8Blockx) & 0x1);
-        }
-    }//for(u8MiuSel = E_MIU_0; u8MiuSel < E_MIU_NUM; u8MiuSel++)
-
+    spin_lock_irqsave(&miu_protect_lock, flags);
+    groups = HAL_MIU_ReadByte(MIU_PROTECT_GROUP_SEL);
+    for (i = 0; i < MIU_MAX_PROTECT_BLOCK; i++) {
+        ProtectGroupSelect[0][i] = (groups >> i) & 1;
+        ProtectAddr[0][i][0] = HAL_MIU_Read4Byte(MIU_PROTECT0_START + i * 8);
+        ProtectAddr[0][i][1] = HAL_MIU_Read4Byte(MIU_PROTECT0_START + i * 8 + 4);
+    }
+    spin_unlock_irqrestore(&miu_protect_lock, flags);
     return TRUE;
+}
+
+bool HAL_MIU_Reserve_CMA7(void)
+{
+    unsigned long flags;
+    bool available;
+
+    spin_lock_irqsave(&miu_protect_lock, flags);
+    available = !adc.owned && !cma7_reserved &&
+                !(HAL_MIU_ReadByte(MIU_PROTECT_EN) & BIT7);
+    if (available)
+        cma7_reserved = true;
+    spin_unlock_irqrestore(&miu_protect_lock, flags);
+    return available;
+}
+
+void HAL_MIU_Release_CMA7(void)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&miu_protect_lock, flags);
+    cma7_reserved = false;
+    spin_unlock_irqrestore(&miu_protect_lock, flags);
 }
 
 static MS_U64 HAL_MIU_UMAOffset(MS_U32 u32MiuSel)
@@ -943,8 +628,12 @@ MS_BOOL HAL_MIU_Kernel_Protect(
     MS_U8   u8MiuSel = E_CHIP_MIU_0;
     MS_PHY  phy64Start;
     MS_PHY  phy64End;
-    MS_U32  u32SelIdGroup = 0;
-    MS_BOOL bisKernellist;
+    unsigned long flags;
+    MS_U8 ids[MIU_MAX_PROTECT_ID_NUM] = { 0 };
+    MS_U16 mask = 0, old_mask, used[MIU_MAX_PROTECT_ID_GROUP_NUM];
+    MS_U32 base, old_base;
+    int group, old_group, i;
+    bool success = false;
 
     phy64Start = HAL_MIU_BA2PA(u64BusStart);
     phy64End = HAL_MIU_BA2PA(u64BusEnd);
@@ -985,9 +674,6 @@ MS_BOOL HAL_MIU_Kernel_Protect(
         MIU_DEBUG_LOG(KERN_ERR, E_MIU_DBGLV_ERR, "%s not support MIU%u!\n", __FUNCTION__, u8MiuSel );
         return false;
     }
-
-    //Check if Protect ID is kernel protect or not
-    bisKernellist = HAL_MIU_CheckProtectID_KernelProtect(pu32ProtectId);
 
     //write_enable
     u8Data = 1 << u8Blockx;
@@ -1082,35 +768,55 @@ MS_BOOL HAL_MIU_Kernel_Protect(
         }
     }
 
-    // Disable MIU protect
-    HAL_MIU_WriteRegBit(u32MiuProtectEn,u8Data,DISABLE);
+    spin_lock_irqsave(&miu_protect_lock, flags);
+    if (adc.owned && u8Blockx == E_MIU_BLOCK_7)
+        goto out;
 
-    if ( bSetFlag )
-    {
-        //select ID Group
-        u32SelIdGroup = HAL_MIU_SelIDGroup(u8MiuSel, u8Blockx, pu32ProtectId, bisKernellist);
+    old_group = !!(HAL_MIU_ReadByte(u32MiuProtectGroupSel) & u8Data);
+    old_base = old_group ? u32RegAddrG1 : u32RegAddr;
+    old_mask = (HAL_MIU_ReadByte(u32MiuProtectEn) & u8Data) ?
+               HAL_MIU_Read2Byte(u32RegAddrIDenable) : 0;
+    used[0] = miu_group_users(0, u8Blockx);
+    used[1] = miu_group_users(1, u8Blockx);
+    if (adc.owned)
+        used[1] |= BIT15;
 
-        if(u32SelIdGroup == E_MIU_ID_GROUP_NONE)
-        {
-            return FALSE;
+    group = 0;
+    base = u32RegAddr;
+    if (bSetFlag) {
+        bool kernel_list;
+
+        if (!pu32ProtectId)
+            goto out;
+        kernel_list = HAL_MIU_CheckProtectID_KernelProtect(pu32ProtectId);
+        if (!miu_plan_ids(pu32ProtectId, base, used[0], ids, &mask)) {
+            if (kernel_list)
+                goto out;
+            group = 1;
+            base = u32RegAddrG1;
+            if (!miu_plan_ids(pu32ProtectId, base, used[1], ids, &mask))
+                goto out;
+        } else if (kernel_list) {
+            /* The kernel mask includes zero IDs, never another block's clients. */
+            for (i = 0; i < MIU_MAX_PROTECT_ID_NUM; i++)
+                if (!ids[i])
+                    mask |= 1 << i;
         }
+    }
 
-        // Set Protect IDs
-        if(HAL_MIU_SetGroupID(u8MiuSel, u8Blockx, pu32ProtectId, u32RegAddr, u32RegAddrG1, u32RegAddrIDenable, u32SelIdGroup, bisKernellist) == FALSE)
-        {
-            return FALSE;
-        }
+    HAL_MIU_WriteRegBit(u32MiuProtectEn, u8Data, DISABLE);
+    HAL_MIU_WriteRegBit(MIU_PROTECT_INVERSE, u8Data, DISABLE);
+    for (i = 0; i < MIU_MAX_PROTECT_ID_NUM; i++) {
+        if (old_mask & ~used[old_group] & (1 << i))
+            HAL_MIU_WriteByte(old_base + i, 0);
+        if (mask & ~used[group] & (1 << i))
+            HAL_MIU_WriteByte(base + i, ids[i]);
+    }
+    HAL_MIU_Write2Byte(u32RegAddrIDenable, mask);
+    ProtectGroupSelect[u8MiuSel][u8Blockx] = group;
+    HAL_MIU_WriteRegBit(u32MiuProtectGroupSel, u8Data, group);
 
-        if(bisKernellist == TRUE)
-        {
-            if( ((MS_U32)(phy64Start >> MIU_PAGE_SHIFT) ) != HAL_MIU_Read4Byte(u32RegAddrStart) || \
-                ((MS_U32)((phy64End >> MIU_PAGE_SHIFT)-1)) != HAL_MIU_Read4Byte((u32RegAddrStart + 4)) )
-            {
-                //close warning log
-                //MIU_DEBUG_LOG(KERN_WARNING, E_MIU_DBGLV_WARNING, " MIU PROTECT WARNING: BLOCK%d IS COVER BY KERNEL PROTECT!!!\n", (int)u8Blockx);
-            }
-
-        }
+    if (bSetFlag) {
         // Start Address
         u32Data = (MS_U32)(phy64Start >> MIU_PAGE_SHIFT);   //8k/unit
         HAL_MIU_Write4Byte(u32RegAddrStart , u32Data);
@@ -1122,33 +828,27 @@ MS_BOOL HAL_MIU_Kernel_Protect(
         ProtectAddr[u8MiuSel][u8Blockx][1] = u32Data;
 
 
-        // Select MIU protect group
-        ProtectGroupSelect[u8MiuSel][u8Blockx] = u32SelIdGroup;
-        HAL_MIU_WriteRegBit(u32MiuProtectGroupSel, u8Data, ProtectGroupSelect[u8MiuSel][u8Blockx]);
-
         // Enable MIU protect
         HAL_MIU_WriteRegBit(u32MiuProtectEn, u8Data, ENABLE);
     }
-    else
-    {
-        //select ID Group
-        u32SelIdGroup = ProtectGroupSelect[u8MiuSel][u8Blockx];
-        // Reset Protect IDs
-        HAL_MIU_ResetGroupID(u8MiuSel, u8Blockx, u32RegAddr, u32RegAddrG1, u32RegAddrIDenable, u32MiuProtectGroupSel, u32SelIdGroup);
-    }
 
-    HAL_MIU_WriteRegBit(MIU_PROTECT_INVERSE, (1 << u8Blockx), DISABLE);
     // clear log
     HAL_MIU_Write2BytesBit(u32MiuProtectEn + REG_MIU_PROTECT_STATUS, TRUE, REG_MIU_PROTECT_LOG_CLR);
     HAL_MIU_Write2BytesBit(u32MiuProtectEn + REG_MIU_PROTECT_STATUS, FALSE, REG_MIU_PROTECT_LOG_CLR);
 
-    return TRUE;
+    success = true;
+out:
+    spin_unlock_irqrestore(&miu_protect_lock, flags);
+    return success;
 }
 
 #define GET_HIT_CLIENT(regval)      (regval >> 8)
 
 MS_BOOL HAL_MIU_Kernel_GetProtectInfo(MS_U8 u8MiuDev, MIU_PortectInfo *pInfo)
 {
+    unsigned long flags;
+    bool adc_hit;
+    MS_U32 page;
     MS_U16 ret = 0;
     MS_U16 loaddr = 0;
     MS_U16 hiaddr = 0;
@@ -1175,12 +875,22 @@ MS_BOOL HAL_MIU_Kernel_GetProtectInfo(MS_U8 u8MiuDev, MIU_PortectInfo *pInfo)
     if (!pInfo)
         return FALSE;
 
+    spin_lock_irqsave(&miu_protect_lock, flags);
     ret = HAL_MIU_Read2Byte(u32Reg+REG_MIU_PROTECT_STATUS);
     loaddr = HAL_MIU_Read2Byte(u32Reg+REG_MIU_PROTECT_LOADDR);
     hiaddr = HAL_MIU_Read2Byte(u32Reg+REG_MIU_PROTECT_HIADDR);
     hitblock = (HAL_MIU_Read2Byte(u32Reg+REG_MIU_PROTECT_BLOCK) & 0xF);
     u32SercureRangeNSIndex = (HAL_MIU_Read2Byte(u32RegTZPC+REG_SECURERANGE_HIT_SECURE_NS_INDEX) >> 7);
     u32SercureRangeLogErrorCode = (HAL_MIU_Read2Byte(u32RegTZPC+REG_SECURERANGE_LOG_ERROR_CODE) & 0xF);
+    page = (((MS_U32)hiaddr << 16) | loaddr) /
+           ((1 << MIU_PAGE_SHIFT) / MIU_PROTECT_ADDRESS_UNIT);
+    adc_hit = hitblock == E_MIU_BLOCK_7 && GET_HIT_CLIENT(ret) == ADC_CLIENT &&
+              miu_adc_active() && page >= adc.start && page <= adc.end;
+    if (ret & REG_MIU_PROTECT_HIT_FALG) {
+        HAL_MIU_Write2BytesBit(u32Reg+REG_MIU_PROTECT_STATUS, TRUE, REG_MIU_PROTECT_LOG_CLR);
+        HAL_MIU_Write2BytesBit(u32Reg+REG_MIU_PROTECT_STATUS, FALSE, REG_MIU_PROTECT_LOG_CLR);
+    }
+    spin_unlock_irqrestore(&miu_protect_lock, flags);
 
     pInfo->bHit = false;
 
@@ -1191,10 +901,7 @@ MS_BOOL HAL_MIU_Kernel_GetProtectInfo(MS_U8 u8MiuDev, MIU_PortectInfo *pInfo)
         {
             //do nothing but clean hit log
         }
-        else if (hitblock == 0x7 && (GET_HIT_CLIENT(ret) == 0x7F))
-        {
-        }
-        else
+        else if (!adc_hit)
         {
             pInfo->bHit = TRUE;
 
@@ -1230,9 +937,6 @@ MS_BOOL HAL_MIU_Kernel_GetProtectInfo(MS_U8 u8MiuDev, MIU_PortectInfo *pInfo)
 
             BUG_ON((miu_hit_panic==1));
         }
-        //clear log
-        HAL_MIU_Write2BytesBit(u32Reg+REG_MIU_PROTECT_STATUS, TRUE, REG_MIU_PROTECT_LOG_CLR);
-        HAL_MIU_Write2BytesBit(u32Reg+REG_MIU_PROTECT_STATUS, FALSE, REG_MIU_PROTECT_LOG_CLR);
     }
 
     return TRUE;
@@ -1436,7 +1140,9 @@ MS_U32 HAL_MIU_Get_Hitkernelpanic(void)
 
 MS_BOOL HAL_MIU_Set_ADCDMA_Protect(MS_PHY start_addr)
 {
-    MS_U32 dram_size = 0;
+    unsigned long flags;
+    MS_U32 dram_size;
+    bool success = false;
 
     if((start_addr & ((1 << MIU_PAGE_SHIFT) -1)) != 0)
     {
@@ -1444,38 +1150,65 @@ MS_BOOL HAL_MIU_Set_ADCDMA_Protect(MS_PHY start_addr)
         return FALSE;
     }
 
+    spin_lock_irqsave(&miu_protect_lock, flags);
     dram_size = (HAL_MIU_Read4Byte(MIU_PROTECT_DRAM_SIZE + 0x4) & 0x1FFFFF);
     start_addr = (start_addr >> MIU_PAGE_SHIFT);
     if(start_addr > dram_size)
     {
         MIU_DEBUG_LOG(KERN_ERR, E_MIU_DBGLV_ERR, "Start address is equal to or more than dram size\n");
-        return FALSE;
+        goto out;
     }
 
-//use block 7
-    HAL_MIU_Write4Byte(MIU_PROTECT7_START, (MS_U32)start_addr);
-    HAL_MIU_Write4Byte((MIU_PROTECT7_START + 0x4), (MS_U32)dram_size);
-//use group 1 ID 16
-    HAL_MIU_WriteByte((MIU_PROTECT0_GROUP1_ID0 + 0xF), 0x7F);
-    HAL_MIU_WriteRegBit(MIU_PROTECT7_ID_ENABLE + 0x1, (1 << 7), ENABLE);
-    HAL_MIU_WriteRegBit(MIU_PROTECT_GROUP_SEL, (1 << 7), ENABLE);
-//set inverse
-    HAL_MIU_WriteRegBit(MIU_PROTECT_INVERSE, (1 << 7), ENABLE);
-    HAL_MIU_WriteRegBit(MIU_PROTECT_EN, (1 << 7), ENABLE);
+    if (adc.owned) {
+        success = adc.start == start_addr && adc.end == dram_size && miu_adc_active();
+        goto out;
+    }
+    if (cma7_reserved || (HAL_MIU_ReadByte(MIU_PROTECT_EN) & BIT7) ||
+        (HAL_MIU_ReadByte(MIU_PROTECT_INVERSE) & BIT7) ||
+        HAL_MIU_Read2Byte(MIU_PROTECT7_ID_ENABLE) ||
+        (miu_group_users(1, E_MIU_BLOCK_7) & BIT15))
+        goto out;
 
-    return TRUE;
+    adc.saved_start = HAL_MIU_Read4Byte(MIU_PROTECT7_START);
+    adc.saved_end = HAL_MIU_Read4Byte(MIU_PROTECT7_START + 4);
+    adc.id = HAL_MIU_ReadByte(ADC_ID_REG);
+    adc.group = !!(HAL_MIU_ReadByte(MIU_PROTECT_GROUP_SEL) & BIT7);
+    adc.start = start_addr;
+    adc.end = dram_size;
+    HAL_MIU_Write4Byte(MIU_PROTECT7_START, adc.start);
+    HAL_MIU_Write4Byte(MIU_PROTECT7_START + 4, adc.end);
+    HAL_MIU_WriteByte(ADC_ID_REG, ADC_CLIENT);
+    HAL_MIU_Write2Byte(MIU_PROTECT7_ID_ENABLE, BIT15);
+    HAL_MIU_WriteRegBit(MIU_PROTECT_GROUP_SEL, BIT7, ENABLE);
+    HAL_MIU_WriteRegBit(MIU_PROTECT_INVERSE, BIT7, ENABLE);
+    HAL_MIU_WriteRegBit(MIU_PROTECT_EN, BIT7, ENABLE);
+    ProtectGroupSelect[0][7] = 1;
+    ProtectAddr[0][7][0] = adc.start;
+    ProtectAddr[0][7][1] = adc.end;
+    adc.owned = true;
+    success = true;
+out:
+    spin_unlock_irqrestore(&miu_protect_lock, flags);
+    return success;
 }
 
 void HAL_MIU_Remove_ADCDMA_Protect(void)
 {
-    if (((HAL_MIU_ReadByte(MIU_PROTECT_INVERSE) & (1 << 7)) > 0) &&
-        (HAL_MIU_ReadByte(MIU_PROTECT0_GROUP1_ID0 + 0xF) == 0x7F))
-    {
-        HAL_MIU_Write4Byte(MIU_PROTECT7_START, 0x0);
-        HAL_MIU_Write4Byte((MIU_PROTECT7_START + 0x4), 0x0);
-        HAL_MIU_WriteByte((MIU_PROTECT0_GROUP1_ID0 + 0xF), 0x0);
-        HAL_MIU_WriteRegBit(MIU_PROTECT7_ID_ENABLE + 0x1, (1 << 7), DISABLE);
-        HAL_MIU_WriteRegBit(MIU_PROTECT_INVERSE, (1 << 7), DISABLE);
-        HAL_MIU_WriteRegBit(MIU_PROTECT_EN, (1 << 7), DISABLE);
+    unsigned long flags;
+
+    spin_lock_irqsave(&miu_protect_lock, flags);
+    if (miu_adc_active()) {
+        HAL_MIU_WriteRegBit(MIU_PROTECT_EN, BIT7, DISABLE);
+        HAL_MIU_WriteRegBit(MIU_PROTECT_INVERSE, BIT7, DISABLE);
+        HAL_MIU_Write2Byte(MIU_PROTECT7_ID_ENABLE, 0);
+        HAL_MIU_WriteByte(ADC_ID_REG, adc.id);
+        HAL_MIU_WriteRegBit(MIU_PROTECT_GROUP_SEL, BIT7, adc.group);
+        HAL_MIU_Write4Byte(MIU_PROTECT7_START, adc.saved_start);
+        HAL_MIU_Write4Byte(MIU_PROTECT7_START + 4, adc.saved_end);
+        ProtectGroupSelect[0][7] = adc.group;
+        ProtectAddr[0][7][0] = adc.saved_start;
+        ProtectAddr[0][7][1] = adc.saved_end;
+        adc.owned = false;
     }
+    spin_unlock_irqrestore(&miu_protect_lock, flags);
 }

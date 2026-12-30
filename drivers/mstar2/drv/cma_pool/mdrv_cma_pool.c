@@ -600,6 +600,18 @@ static inline struct heap_proc_info * find_heap_proc_info(unsigned int heap_id, 
         return NULL;
 }
 
+static void mark_cma_buffer_free(struct cma_buffer *buffer)
+{
+#ifdef CONFIG_MP_MMA_ENABLE
+    /* Merging free neighbors loses their individual authorization addresses. */
+    mma_physical_buffer_unauthorize(buffer->start_pa, true);
+#endif
+    buffer->freed = 1;
+    buffer->mapped = 0;
+    buffer->cpu_addr = NULL;
+    buffer->pid = INVALID_PID;
+}
+
 /* release a specified heap with heap_id, all allocated_buffers will be freed */
 static int CMA_Pool_Release_Heap(unsigned int heap_id, filp_private * pdev)
 {
@@ -635,8 +647,7 @@ static int CMA_Pool_Release_Heap(unsigned int heap_id, filp_private * pdev)
 			if(buffer_node->freed == 0)
 			{
 				printk(CMA_DEBUG "\033[35mFunction = %s, Line = %d, ready to freed buffer_start: 0x%lX, length: 0x%lX\033[m\n", __PRETTY_FUNCTION__, __LINE__, buffer_node->start_pa, buffer_node->length);
-				buffer_node->freed = 1;
-				buffer_node->pid = INVALID_PID;
+				mark_cma_buffer_free(buffer_node);
 				heap_info->alloc_list.using_count--;
 				heap_info->alloc_list.freed_count++;
 			}
@@ -747,8 +758,7 @@ static int CMA_Pool_Release(struct inode *inode, struct file *filp)
 				if(buffer_node->freed == 0)
 				{
 					printk(CMA_DEBUG "\033[35mFunction = %s, Line = %d, ready to freed buffer_start: 0x%lX, length: 0x%lX\033[m\n", __PRETTY_FUNCTION__, __LINE__, buffer_node->start_pa, buffer_node->length);
-					buffer_node->freed = 1;
-					buffer_node->pid = INVALID_PID;
+					mark_cma_buffer_free(buffer_node);
 					heap_info->alloc_list.using_count--;
 					heap_info->alloc_list.freed_count++;
 				}
@@ -1142,9 +1152,7 @@ static struct cma_buffer * SplitBuffer(unsigned long start_pa, unsigned long len
             {
                 alloc_list->freed_count++;
                 alloc_list->using_count--;
-                buffer_node->freed = 1;
-                buffer_node->cpu_addr = 0;
-                buffer_node->pid = INVALID_PID;
+                mark_cma_buffer_free(buffer_node);
             }
         }
         else
@@ -1174,9 +1182,7 @@ static struct cma_buffer * SplitBuffer(unsigned long start_pa, unsigned long len
             else
             {
                 alloc_list->freed_count++;
-                buffer_node->freed = 1;
-                buffer_node->cpu_addr = 0;
-                buffer_node->pid = INVALID_PID;
+                mark_cma_buffer_free(buffer_node);
             }
         }
     }
@@ -1203,9 +1209,7 @@ static struct cma_buffer * SplitBuffer(unsigned long start_pa, unsigned long len
         else
         {
             alloc_list->freed_count++;
-            buffer_node->freed = 1;
-            buffer_node->cpu_addr = 0;
-            buffer_node->pid = INVALID_PID;
+            mark_cma_buffer_free(buffer_node);
         }
     }
     else //in the middle(into 2 find buffers and one ready_to_be_allocated buffer)
@@ -1249,9 +1253,7 @@ static struct cma_buffer * SplitBuffer(unsigned long start_pa, unsigned long len
             buffer_node1->freed = 0;
             alloc_list->using_count++;
 
-            buffer_node->freed = 1;
-            buffer_node->cpu_addr = 0;
-            buffer_node->pid = INVALID_PID;
+            mark_cma_buffer_free(buffer_node);
         }
     }
 
@@ -1301,7 +1303,7 @@ size_t length, unsigned int flags)
 #if defined(CONFIG_MSTAR_MIUPROTECT) && defined(CONFIG_MP_MMA_ENABLE)
        //will do miu protect related in miu protect module.
 #else
-int idleBlockIndx(struct MIU_ProtectRanges * pranges)
+static int reserve_miu_block(struct MIU_ProtectRanges *pranges)
 {
     int index = 0;
 
@@ -1309,11 +1311,24 @@ int idleBlockIndx(struct MIU_ProtectRanges * pranges)
     {
         if(pranges->miuBlockStatus[index] == MIU_BLOCK_IDLE)
         {
+#ifdef CONFIG_MSTAR_M7332
+            if (index == E_MIU_BLOCK_7 && !HAL_MIU_Reserve_CMA7())
+                continue;
+#endif
             return index;
         }
     }
 
     return -1;
+}
+
+static void release_miu_block(struct MIU_ProtectRanges *pranges, int index)
+{
+    pranges->miuBlockStatus[index] = MIU_BLOCK_IDLE;
+#ifdef CONFIG_MSTAR_M7332
+    if (index == E_MIU_BLOCK_7)
+        HAL_MIU_Release_CMA7();
+#endif
 }
 #endif
 
@@ -1436,11 +1451,11 @@ static int deleteKRange(struct cma_memory_info * heap_info, struct cma_buffer * 
       return miuprotect_deleteKRange(buffer->start_pa,buffer->length);
 #else
     struct MIU_ProtectRanges * pranges = heap_info->pranges;
-    MIU_ProtectRange * range,  * r_front = NULL, * r_back= NULL;
-    MIU_ProtectRange old;
+    MIU_ProtectRange *range, *r_back = NULL;
+    unsigned long start, end;
     unsigned long r_front_len = 0, r_back_len = 0;
     int miuBlockIndex = -1;
-    bool find = false, protect_ret = false;
+    bool find = false;
     int ret = 0;
 
     if(buffer->length == 0)
@@ -1465,9 +1480,6 @@ static int deleteKRange(struct cma_memory_info * heap_info, struct cma_buffer * 
             && ((buffer->start_pa+buffer->length) <= (range->start_pa+range->length)))
         {
             find = true;
-            old.start_pa = range->start_pa;
-            old.length = range->length;
-            old.miuBlockIndex = range->miuBlockIndex;
             break;
         }
     }
@@ -1484,7 +1496,7 @@ static int deleteKRange(struct cma_memory_info * heap_info, struct cma_buffer * 
 
     if((r_front_len != 0) && (r_back_len != 0))
     {
-        miuBlockIndex = idleBlockIndx(pranges);
+        miuBlockIndex = reserve_miu_block(pranges);
         if(miuBlockIndex < 0)
         {
            ret = -ENXIO;
@@ -1495,58 +1507,58 @@ static int deleteKRange(struct cma_memory_info * heap_info, struct cma_buffer * 
         r_back = (MIU_ProtectRange *)kzalloc(sizeof(MIU_ProtectRange), GFP_KERNEL);
         if(!r_back)
         {
+           release_miu_block(pranges, miuBlockIndex);
            ret = -ENOMEM;
            printk(CMA_ERR "no memory\n");
            goto DELETE_KRANGE_DONE;
         }
 
-        r_front = range;
-        r_front->length = r_front_len;
-
         r_back->start_pa = buffer->start_pa + buffer->length;
         r_back->length = r_back_len;
         r_back->miuBlockIndex = miuBlockIndex;
-        INIT_LIST_HEAD(&r_back->list_node);
-        list_add(&r_back->list_node, &r_front->list_node);
-        pranges->krange_num++;
+        /* Cover the tail before shrinking the original protected range. */
+        if (!_miu_kernel_protect(miuBlockIndex, kernal_protect_client_id,
+                r_back->start_pa, r_back->start_pa + r_back_len, MIU_PROTECT_ENABLE)) {
+            release_miu_block(pranges, miuBlockIndex);
+            kfree(r_back);
+            ret = -EIO;
+            goto DELETE_KRANGE_DONE;
+        }
     }
-    else if(r_front_len != 0) //and (r_back_len == 0)
-    {
-        r_front = range;
-        r_front->length = r_front_len;
+
+    start = range->start_pa;
+    end = start + range->length;
+    if (r_front_len)
+        end = buffer->start_pa;
+    else if (r_back_len)
+        start = buffer->start_pa + buffer->length;
+
+    if (!_miu_kernel_protect(range->miuBlockIndex, kernal_protect_client_id,
+            start, end, (r_front_len || r_back_len) ? MIU_PROTECT_ENABLE : MIU_PROTECT_DISABLE)) {
+        if (r_back) {
+            if (_miu_kernel_protect(miuBlockIndex, kernal_protect_client_id,
+                    r_back->start_pa, r_back->start_pa + r_back_len, MIU_PROTECT_DISABLE))
+                release_miu_block(pranges, miuBlockIndex);
+            else
+                pranges->miuBlockStatus[miuBlockIndex] = MIU_BLOCK_BUSY;
+            kfree(r_back);
+        }
+        ret = -EIO;
+        goto DELETE_KRANGE_DONE;
     }
-    else if(r_back_len != 0) //and (r_front_len == 0)
-    {
-        r_back = range;
-        r_back->start_pa = buffer->start_pa + buffer->length;
-        r_back->length = r_back_len;
-    }
-    else //((r_front_len == 0) && (r_back_len == 0))
-    {
+    if (!r_front_len && !r_back_len) {
+        release_miu_block(pranges, range->miuBlockIndex);
         list_del(&range->list_node);
         kfree(range);
         pranges->krange_num--;
+    } else {
+        range->start_pa = start;
+        range->length = end - start;
     }
-
-    protect_ret = _miu_kernel_protect(old.miuBlockIndex, kernal_protect_client_id, old.start_pa,
-        old.start_pa + old.length, MIU_PROTECT_DISABLE);
-    MCMA_BUG_ON(!protect_ret);
-    pranges->miuBlockStatus[old.miuBlockIndex] = MIU_BLOCK_IDLE;
-
-    if(r_front)
-    {
-        protect_ret = _miu_kernel_protect(r_front->miuBlockIndex, kernal_protect_client_id,
-            r_front->start_pa, r_front->start_pa+r_front->length, MIU_PROTECT_ENABLE);
-        MCMA_BUG_ON(!protect_ret);
-        pranges->miuBlockStatus[r_front->miuBlockIndex] = MIU_BLOCK_BUSY;
-    }
-
-    if(r_back)
-    {
-        protect_ret = _miu_kernel_protect(r_back->miuBlockIndex, kernal_protect_client_id,
-            r_back->start_pa, r_back->start_pa+r_back->length, MIU_PROTECT_ENABLE);
-        MCMA_BUG_ON(!protect_ret);
-        pranges->miuBlockStatus[r_back->miuBlockIndex] = MIU_BLOCK_BUSY;
+    if (r_back) {
+        list_add(&r_back->list_node, &range->list_node);
+        pranges->miuBlockStatus[miuBlockIndex] = MIU_BLOCK_BUSY;
+        pranges->krange_num++;
     }
 
 DELETE_KRANGE_DONE:
@@ -1566,7 +1578,8 @@ static int addKRange(struct cma_memory_info * heap_info, struct cma_buffer * buf
     MIU_ProtectRange *r_prev = NULL, *r_next= NULL;
     MIU_ProtectRange *range;
     int miuBlockIndex = -1;
-    bool protect_ret = false;
+    unsigned long start = buffer->start_pa, end = start + buffer->length;
+    bool join_prev, join_next;
     int ret = 0;
 
     if(buffer->length == 0)
@@ -1609,73 +1622,39 @@ static int addKRange(struct cma_memory_info * heap_info, struct cma_buffer * buf
             r_next = list_first_entry(&pranges->list_head, MIU_ProtectRange, list_node);	// r_next will be first krange
     }
 
-    //till now, find the prev range and next range of buffer freed
-    if(r_prev && r_next)
-    {
-        if(((r_prev->start_pa + r_prev->length) == buffer->start_pa)
-            && ((buffer->start_pa + buffer->length) == r_next->start_pa))	// the buffer is just the hole between r_prev and r_next
-        {
-			// disable r_prev
-            protect_ret = _miu_kernel_protect(r_prev->miuBlockIndex, kernal_protect_client_id,
-                r_prev->start_pa, r_prev->start_pa + r_prev->length, MIU_PROTECT_DISABLE);
-            MCMA_BUG_ON(!protect_ret);
-
-			// disable r_next
-            protect_ret = _miu_kernel_protect(r_next->miuBlockIndex, kernal_protect_client_id,
-                r_next->start_pa, r_next->start_pa + r_next->length, MIU_PROTECT_DISABLE);
-            MCMA_BUG_ON(!protect_ret);
-            pranges->miuBlockStatus[r_next->miuBlockIndex] = MIU_BLOCK_IDLE;	// mark a k_range is available
-
-            r_prev->length += (r_next->length + buffer->length);				// extend the r_prev length, and protect it
-            protect_ret = _miu_kernel_protect(r_prev->miuBlockIndex, kernal_protect_client_id,
-                r_prev->start_pa, r_prev->start_pa + r_prev->length, MIU_PROTECT_ENABLE);
-            MCMA_BUG_ON(!protect_ret);
-
+    join_prev = r_prev && r_prev->start_pa + r_prev->length == start;
+    join_next = r_next && end == r_next->start_pa;
+    if (join_prev || join_next) {
+        range = join_prev ? r_prev : r_next;
+        if (join_prev)
+            start = r_prev->start_pa;
+        if (join_next)
+            end += r_next->length;
+        if (!_miu_kernel_protect(range->miuBlockIndex, kernal_protect_client_id,
+                start, end, MIU_PROTECT_ENABLE)) {
+            ret = -EIO;
+            goto ADD_KRANGE_DONE;
+        }
+        if (join_prev && join_next) {
+            if (!_miu_kernel_protect(r_next->miuBlockIndex, kernal_protect_client_id,
+                    r_next->start_pa, end, MIU_PROTECT_DISABLE)) {
+                _miu_kernel_protect(r_prev->miuBlockIndex, kernal_protect_client_id,
+                        start, start + r_prev->length, MIU_PROTECT_ENABLE);
+                ret = -EIO;
+                goto ADD_KRANGE_DONE;
+            }
+            release_miu_block(pranges, r_next->miuBlockIndex);
             list_del(&r_next->list_node);
             kfree(r_next);
             pranges->krange_num--;
-
-            goto ADD_KRANGE_DONE;
         }
-    }
-
-    if(r_prev)
-    {
-        if((r_prev->start_pa + r_prev->length) == buffer->start_pa)
-        {
-            protect_ret = _miu_kernel_protect(r_prev->miuBlockIndex, kernal_protect_client_id,
-                r_prev->start_pa, r_prev->start_pa + r_prev->length, MIU_PROTECT_DISABLE);
-            MCMA_BUG_ON(!protect_ret);
-
-            r_prev->length += buffer->length;
-            protect_ret = _miu_kernel_protect(r_prev->miuBlockIndex, kernal_protect_client_id,
-                r_prev->start_pa, r_prev->start_pa + r_prev->length, MIU_PROTECT_ENABLE);
-            MCMA_BUG_ON(!protect_ret);
-
-            goto ADD_KRANGE_DONE;
-        }
-    }
-
-    if(r_next)
-    {
-        if((buffer->start_pa + buffer->length) == r_next->start_pa)
-        {
-			protect_ret = _miu_kernel_protect(r_next->miuBlockIndex, kernal_protect_client_id,
-                r_next->start_pa, r_next->start_pa + r_next->length, MIU_PROTECT_DISABLE);
-            MCMA_BUG_ON(!protect_ret);
-
-            r_next->start_pa = buffer->start_pa;
-            r_next->length += buffer->length;
-            protect_ret = _miu_kernel_protect(r_next->miuBlockIndex, kernal_protect_client_id,
-                r_next->start_pa, r_next->start_pa + r_next->length, MIU_PROTECT_ENABLE);
-            MCMA_BUG_ON(!protect_ret);
-
-            goto ADD_KRANGE_DONE;
-        }
+        range->start_pa = start;
+        range->length = end - start;
+        goto ADD_KRANGE_DONE;
     }
 
 	// use a new k_range for this buffer
-    miuBlockIndex = idleBlockIndx(pranges);
+    miuBlockIndex = reserve_miu_block(pranges);
     if(miuBlockIndex < 0)
     {
        ret = -ENXIO;
@@ -1687,6 +1666,7 @@ static int addKRange(struct cma_memory_info * heap_info, struct cma_buffer * buf
     range = (MIU_ProtectRange *)kzalloc(sizeof(MIU_ProtectRange), GFP_KERNEL);
     if(!range)
     {
+       release_miu_block(pranges, miuBlockIndex);
        ret = -ENOMEM;
        printk(CMA_ERR "no memory\n");
        goto ADD_KRANGE_DONE;
@@ -1694,15 +1674,19 @@ static int addKRange(struct cma_memory_info * heap_info, struct cma_buffer * buf
     range->start_pa = buffer->start_pa;
     range->length = buffer->length;
     range->miuBlockIndex = miuBlockIndex;
+    if (!_miu_kernel_protect(miuBlockIndex, kernal_protect_client_id,
+            start, end, MIU_PROTECT_ENABLE)) {
+        release_miu_block(pranges, miuBlockIndex);
+        kfree(range);
+        ret = -EIO;
+        goto ADD_KRANGE_DONE;
+    }
     INIT_LIST_HEAD(&range->list_node);
     if(r_prev)
         list_add(&range->list_node, &r_prev->list_node);
     else
         list_add(&range->list_node, &pranges->list_head);
 
-    protect_ret = _miu_kernel_protect(range->miuBlockIndex, kernal_protect_client_id,
-        range->start_pa, range->start_pa + range->length, MIU_PROTECT_ENABLE);
-    MCMA_BUG_ON(!protect_ret);
     pranges->miuBlockStatus[range->miuBlockIndex] = MIU_BLOCK_BUSY;
     pranges->krange_num++;
 
@@ -1993,6 +1977,14 @@ ALLOC_RETRY:
         INIT_LIST_HEAD(&buffer->list);
         buffer->freed = 0;
 
+        ret = deleteKRange(heap_info, buffer);
+        if (ret) {
+            dma_release_from_contiguous(heap_info->dev, page, length >> PAGE_SHIFT);
+            kfree(buffer_hole);
+            kfree(buffer);
+            goto ALLOCAT_BUFF_FAIL;
+        }
+
         //insert the buffer node into alloc_list(be in order)
         if(alloc_at_front)
             list_add(&buffer->list, &heap_info->alloc_list.list_head);
@@ -2015,23 +2007,6 @@ ALLOC_RETRY:
             heap_info->alloc_list.min_start = buffer->start_pa;
         if((buffer->start_pa+buffer->length) > heap_info->alloc_list.max_end)
             heap_info->alloc_list.max_end = buffer->start_pa + buffer->length;
-    }
-
-    if(!find_in_freelist)
-    {
-        ret = deleteKRange(heap_info, buffer);	// this buffer will contain hole_buffer(if hole_buffer exists)
-        if(ret)
-        {
-            MCMA_CUST_ERR("update kernal range fail\n");
-            MCMA_CUST_ERR("update kernal range fail\n");
-            MCMA_CUST_ERR("update kernal range fail\n");
-            MCMA_CUST_ERR("update kernal range fail\n");
-            MCMA_CUST_ERR("update kernal range fail\n");
-            MCMA_CUST_ERR("update kernal range fail\n");
-            MCMA_CUST_ERR("update kernal range fail\n");
-            MCMA_CUST_ERR("update kernal range fail\n");
-            goto ALLOCAT_BUFF_FAIL;
-        }
 
         if(length_buffer_hole > 0)	// this means we have holes during this allocation, we will reserve this hole(cma_alloc, done by above dma_alloc_from_contiguous_addr()), but we do not mapping this hole(CMA_Pool_Mapping)
         {
@@ -2163,7 +2138,7 @@ static void free_buffer_list(struct cma_memory_info *heap_info, struct cma_buffe
 
 	list_for_each_entry_safe(buffer, next, &buffer_list->list_head, list)	// from this heap_info, search every buffer
     {
-		if((buffer->freed == 1) && (next->freed == 1))						// in current case, buffers must be neighbor, so, merge contiguous freed buffers
+		if (buffer->freed && !list_is_last(&buffer->list, &buffer_list->list_head) && next->freed)
 		{
 			if(buffer->start_pa + buffer->length == next->start_pa)
 			{
@@ -2189,7 +2164,8 @@ static void free_buffer_list(struct cma_memory_info *heap_info, struct cma_buffe
 	}
 
     front = list_entry(heap_info->alloc_list.list_head.next, struct cma_buffer, list);	// check if 1st buffer is free? we can only free 1st or last_one buffer because kernel protect limitation
-    if(front->freed == 1)
+    /* Keep free pages in the heap until they are protected for Linux. */
+    if (front->freed && !addKRange(heap_info, front))
     {
 		printk(CMA_DEBUG "\033[35mFunction = %s, Line = %d, free front\033[m\n", __PRETTY_FUNCTION__, __LINE__);
         list_del(&front->list);		// remove form list
@@ -2203,7 +2179,7 @@ static void free_buffer_list(struct cma_memory_info *heap_info, struct cma_buffe
         goto UPDATE_MIN_MAX;
 
     back = list_entry(heap_info->alloc_list.list_head.prev, struct cma_buffer, list);	// check if last_one buffer is free? we can only free 1st or last_one buffer because kernel protect limitation
-    if(back->freed == 1)
+    if (back != front && back->freed && !addKRange(heap_info, back))
     {
 		printk(CMA_DEBUG "\033[35mFunction = %s, Line = %d, free back\033[m\n", __PRETTY_FUNCTION__, __LINE__);
         list_del(&back->list);
@@ -2232,7 +2208,6 @@ UPDATE_MIN_MAX:
 //before call this API, lock heap info mutex firstly
 static void free_buffer_list_and_release_special_buf(struct cma_memory_info *heap_info, struct cma_buffer **release_buf_front , struct cma_buffer **release_buf_back)
 {
-	int ret = 0;
 	struct cma_buffer *front = NULL, *back = NULL;
 	free_buffer_list(heap_info, release_buf_front, release_buf_back);
 	if(*release_buf_front)
@@ -2242,14 +2217,10 @@ static void free_buffer_list_and_release_special_buf(struct cma_memory_info *hea
 	if(front)
 	{
 		//printk("\033[35mFunction = %s, Line = %d, release_buf_front\033[m\n", __PRETTY_FUNCTION__, __LINE__);
-		ret = addKRange(heap_info, front);
 #ifdef CONFIG_MP_CMA_PATCH_CMA_UNCACHED_DIRECT_MAPPING
         if(heap_info->flags & CMA_MEMINFO_FLG_DIRECT_MAPPING_UNCACHE){
             modify_kpage_mapping_conti(front->page, front->length >> PAGE_SHIFT,MT_MEMORY);
         }
-#endif
-#ifdef CONFIG_MP_MMA_ENABLE
-		mma_physical_buffer_unauthorize(front->start_pa,true);
 #endif
 		dma_release_from_contiguous(heap_info->dev, front->page, front->length >> PAGE_SHIFT);
 		kfree(front);
@@ -2258,14 +2229,10 @@ static void free_buffer_list_and_release_special_buf(struct cma_memory_info *hea
 	if(back)
 	{
 		//printk("\033[35mFunction = %s, Line = %d, release_buf_back\033[m\n", __PRETTY_FUNCTION__, __LINE__);
-		ret = addKRange(heap_info, back);
 #ifdef CONFIG_MP_CMA_PATCH_CMA_UNCACHED_DIRECT_MAPPING
         if(heap_info->flags & CMA_MEMINFO_FLG_DIRECT_MAPPING_UNCACHE){
             modify_kpage_mapping_conti(back->page, back->length >> PAGE_SHIFT,MT_MEMORY);
         }
-#endif
-#ifdef CONFIG_MP_MMA_ENABLE
-		mma_physical_buffer_unauthorize(back->start_pa,true);
 #endif
 		dma_release_from_contiguous(heap_info->dev, back->page, back->length >> PAGE_SHIFT);
 		kfree(back);
@@ -3454,6 +3421,7 @@ static int CMA_Pool_MMap(struct file *filp, struct vm_area_struct *vma)
 #if defined(CONFIG_MSTAR_MIUPROTECT) && defined(CONFIG_MP_MMA_ENABLE)
        //will do miu protect related in miu protect module.
 #else
+#ifdef CONFIG_MSTAR_MIUSLITS
 /*  this API for the case, in same miu, two adjacent lx exist, they can share same miu protect block
   *              LX_MEM                   LX2_MEM
   *  |-----------------| ------------------|
@@ -3485,8 +3453,6 @@ static int _insertKRange(int miu_index, unsigned long lx_addr, unsigned long lx_
     }
     return -1;
 }
-
-#ifdef CONFIG_MSTAR_MIUSLITS
 
 static void parseKernelLayOut(void)
 {
@@ -3741,7 +3707,7 @@ static void dump_lx_layout_krange(void)
     }
 }
 
-static void init_glob_miu_kranges(void)
+static int init_glob_miu_kranges(void)
 {
     int i = 0;
 
@@ -3768,121 +3734,49 @@ static void init_glob_miu_kranges(void)
         _kerne_protect(&lx_layout[i]);
     }
     //dump_lx_layout_krange();
+    return 0;
 }
 #else
-static void init_glob_miu_kranges(void)
+static int init_glob_miu_kranges(void)
 {
-    unsigned long offset = 0;
-    MIU_ProtectRange *krange = NULL;
-    int i = 0, miu_index = 0;
+    const struct {
+        unsigned long start, length;
+    } lx[] = {
+        { PHYS_OFFSET, lx_mem_size },
+        { lx_mem2_addr, lx_mem2_size },
+        { lx_mem3_addr, lx_mem3_size },
+        { lx_mem4_addr, lx_mem4_size },
+    };
+    struct cma_memory_info heap = { 0 };
+    struct cma_buffer buffer = { 0 };
+    unsigned long offset;
+    unsigned int i, miu_index;
+    int ret;
 
     for(i = 0; i < KERN_CHUNK_NUM; ++i)
     {
         glob_miu_kranges[i].miu = i;
-        memset(glob_miu_kranges[i].miuBlockStatus, 0, sizeof(unsigned char)*MIU_BLOCK_NUM);
+        memset(glob_miu_kranges[i].miuBlockStatus, 0, sizeof(glob_miu_kranges[i].miuBlockStatus));
         glob_miu_kranges[i].krange_num = 0;
         mutex_init(&glob_miu_kranges[i].lock);
         INIT_LIST_HEAD(&glob_miu_kranges[i].list_head);
     }
 
-    if(lx_mem_size != INVALID_PHY_ADDR)
-    {
-        phy_to_MiuOffset(PHYS_OFFSET, &miu_index, &offset);
-
-		printk("\033[35mFunction = %s, Line = %d, Insert KProtect for LX @ MIU: %d\033[m\n", __PRETTY_FUNCTION__, __LINE__, miu_index);
-        krange = (MIU_ProtectRange *)kzalloc(sizeof(MIU_ProtectRange), GFP_KERNEL);
-        MCMA_BUG_ON(!krange);
-        INIT_LIST_HEAD(&krange->list_node);
-        krange->start_pa = PHYS_OFFSET;
-        krange->length = lx_mem_size;
-        krange->miuBlockIndex = glob_miu_kranges[miu_index].krange_num;	// use miu_index's kernel protect
-        // kernel protect block index start with 0
-
-		printk("\033[35mFunction = %s, Line = %d, [INIT] for LX0 kprotect: from 0x%lX to 0x%lX, using block %u\033[m\n", __PRETTY_FUNCTION__, __LINE__, krange->start_pa, krange->start_pa + krange->length, krange->miuBlockIndex);
-		_miu_kernel_protect(krange->miuBlockIndex, kernal_protect_client_id,
-            krange->start_pa, krange->start_pa + krange->length, MIU_PROTECT_ENABLE);
-        glob_miu_kranges[miu_index].miuBlockStatus[krange->miuBlockIndex] = MIU_BLOCK_BUSY;
-
-        glob_miu_kranges[miu_index].krange_num++;						// next miu_index's kernel protect id
-        list_add_tail(&krange->list_node, &glob_miu_kranges[miu_index].list_head);
+    for (i = 0; i < ARRAY_SIZE(lx); i++) {
+        if (lx[i].length == INVALID_PHY_ADDR || !lx[i].length)
+            continue;
+        phy_to_MiuOffset(lx[i].start, &miu_index, &offset);
+        if (miu_index >= KERN_CHUNK_NUM)
+            return -EINVAL;
+        heap.miu = miu_index;
+        heap.pranges = &glob_miu_kranges[miu_index];
+        buffer.start_pa = lx[i].start;
+        buffer.length = lx[i].length;
+        ret = addKRange(&heap, &buffer);
+        if (ret)
+            return ret;
     }
-
-    if(lx_mem2_size != INVALID_PHY_ADDR)
-    {
-        phy_to_MiuOffset(lx_mem2_addr, &miu_index, &offset);
-
-		printk("\033[35mFunction = %s, Line = %d, Insert KProtect for LX2 @ MIU: %d\033[m\n", __PRETTY_FUNCTION__, __LINE__, miu_index);
-        if(_insertKRange(miu_index, lx_mem2_addr, lx_mem2_size))	// we first check if LX2 can be combined to an existed protect_block(krange), if not, we add a new protect_block(krange)
-        {
-            krange = (MIU_ProtectRange *)kzalloc(sizeof(MIU_ProtectRange), GFP_KERNEL);
-            MCMA_BUG_ON(!krange);
-            INIT_LIST_HEAD(&krange->list_node);
-            krange->start_pa = lx_mem2_addr;
-            krange->length = lx_mem2_size;
-            krange->miuBlockIndex = glob_miu_kranges[miu_index].krange_num;
-            //kernel protect block index start with 0
-
-			printk("\033[35mFunction = %s, Line = %d, [INIT] for LX2 kprotect: from 0x%lX to 0x%lX, using block %u\033[m\n", __PRETTY_FUNCTION__, __LINE__, krange->start_pa, krange->start_pa + krange->length, krange->miuBlockIndex);
-            _miu_kernel_protect(krange->miuBlockIndex, kernal_protect_client_id,
-                krange->start_pa, krange->start_pa + krange->length, MIU_PROTECT_ENABLE);
-            glob_miu_kranges[miu_index].miuBlockStatus[krange->miuBlockIndex] = MIU_BLOCK_BUSY;
-
-            glob_miu_kranges[miu_index].krange_num++;
-            list_add_tail(&krange->list_node, &glob_miu_kranges[miu_index].list_head);
-        }
-    }
-
-    if(lx_mem3_size != INVALID_PHY_ADDR)
-    {
-        phy_to_MiuOffset(lx_mem3_addr, &miu_index, &offset);
-
-		printk("\033[35mFunction = %s, Line = %d, Insert KProtect for LX3 @ MIU: %d\033[m\n", __PRETTY_FUNCTION__, __LINE__, miu_index);
-        if(_insertKRange(miu_index, lx_mem3_addr, lx_mem3_size))	// we first check if LX3 can be combined to an existed protect_block(krange), if not, we add a new protect_block(krange)
-        {
-            krange = (MIU_ProtectRange *)kzalloc(sizeof(MIU_ProtectRange), GFP_KERNEL);
-            MCMA_BUG_ON(!krange);
-            INIT_LIST_HEAD(&krange->list_node);
-            krange->start_pa = lx_mem3_addr;
-            krange->length = lx_mem3_size;
-            krange->miuBlockIndex = glob_miu_kranges[miu_index].krange_num;
-            //kernel protect block index start with 0
-
-			printk("\033[35mFunction = %s, Line = %d, [INIT] for LX3 kprotect: from 0x%lX to 0x%lX, using block %u\033[m\n", __PRETTY_FUNCTION__, __LINE__, krange->start_pa, krange->start_pa + krange->length, krange->miuBlockIndex);
-            _miu_kernel_protect(krange->miuBlockIndex, kernal_protect_client_id,
-                krange->start_pa, krange->start_pa+krange->length, MIU_PROTECT_ENABLE);
-            glob_miu_kranges[miu_index].miuBlockStatus[krange->miuBlockIndex] = MIU_BLOCK_BUSY;
-
-            glob_miu_kranges[miu_index].krange_num++;
-
-            list_add_tail(&krange->list_node, &glob_miu_kranges[miu_index].list_head);
-        }
-    }
-
-	if(lx_mem4_size != INVALID_PHY_ADDR)
-    {
-        phy_to_MiuOffset(lx_mem4_addr, &miu_index, &offset);
-
-		printk("\033[35mFunction = %s, Line = %d, Insert KProtect for LX4 @ MIU: %d\033[m\n", __PRETTY_FUNCTION__, __LINE__, miu_index);
-        if(_insertKRange(miu_index, lx_mem4_addr, lx_mem4_size))	// we first check if LX4 can be combined to an existed protect_block(krange), if not, we add a new protect_block(krange)
-        {
-            krange = (MIU_ProtectRange *)kzalloc(sizeof(MIU_ProtectRange), GFP_KERNEL);
-            MCMA_BUG_ON(!krange);
-            INIT_LIST_HEAD(&krange->list_node);
-            krange->start_pa = lx_mem4_addr;
-            krange->length = lx_mem4_size;
-            krange->miuBlockIndex = glob_miu_kranges[miu_index].krange_num;
-            //kernel protect block index start with 0
-
-			printk("\033[35mFunction = %s, Line = %d, [INIT] for LX4 kprotect: from 0x%lX to 0x%lX, using block %u\033[m\n", __PRETTY_FUNCTION__, __LINE__, krange->start_pa, krange->start_pa + krange->length, krange->miuBlockIndex);
-            _miu_kernel_protect(krange->miuBlockIndex, kernal_protect_client_id,
-                krange->start_pa, krange->start_pa+krange->length, MIU_PROTECT_ENABLE);
-            glob_miu_kranges[miu_index].miuBlockStatus[krange->miuBlockIndex] = MIU_BLOCK_BUSY;
-
-            glob_miu_kranges[miu_index].krange_num++;
-
-            list_add_tail(&krange->list_node, &glob_miu_kranges[miu_index].list_head);
-        }
-    }
+    return 0;
 }
 #endif
 #endif
@@ -4751,6 +4645,21 @@ MSYSTEM_STATIC int __init mod_cmapool_init(void)
         return s32Ret;
     }
 
+#if !defined(CONFIG_MSTAR_MIUPROTECT) || !defined(CONFIG_MP_MMA_ENABLE)
+    s32Ret = -EIO;
+    if (MDrv_MIU_Kernel_Init()) {
+        kernal_protect_client_id = MDrv_MIU_Kernel_GetDefaultClientID_KernelProtect();
+        if (kernal_protect_client_id)
+            s32Ret = init_glob_miu_kranges();
+    }
+    if (s32Ret) {
+        printk(CMA_ERR "Cannot protect kernel memory: %d\n", s32Ret);
+        unregister_chrdev_region(dev, MOD_CMAPOOL_DEVICE_COUNT);
+        class_destroy(cmapool_class);
+        return s32Ret;
+    }
+#endif
+    INIT_LIST_HEAD(&heap_info_list);
     cdev_init(&CMAPoolDev.cDevice, &CMAPoolDev.CMAPoolFop);
     if (0!= (s32Ret= cdev_add(&CMAPoolDev.cDevice, dev, MOD_CMAPOOL_DEVICE_COUNT)))
     {
@@ -4760,18 +4669,6 @@ MSYSTEM_STATIC int __init mod_cmapool_init(void)
         return s32Ret;
     }
     device_create(cmapool_class, NULL, dev, NULL, MOD_CMAPOOL_NAME);
-
-#if defined(CONFIG_MSTAR_MIUPROTECT) && defined(CONFIG_MP_MMA_ENABLE)
-	//will do miu protect related in miu protect module.
-#else
-    MCMA_BUG_ON(FALSE == MDrv_MIU_Kernel_Init());
-    kernal_protect_client_id = MDrv_MIU_Kernel_GetDefaultClientID_KernelProtect();
-
-	/* to set kernel_protect for each lxmem */
-	init_glob_miu_kranges();
-#endif
-
-    INIT_LIST_HEAD(&heap_info_list);
 
     CMAPoolDev.debug_root = debugfs_create_dir("cma_pool", NULL);
 	if (!CMAPoolDev.debug_root)

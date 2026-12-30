@@ -142,9 +142,11 @@ static int store_timestamp(struct file *file, const char *buffer,
 			   size_t count, loff_t * pos)
 {
 	char *buf, *nbuf;
-	size_t written;
 	unsigned long len =
 		(count > TAGSTRING_SIZE - 1) ? TAGSTRING_SIZE - 1 : count;
+
+	if (!len)
+		return 0;
 
 	if (in_interrupt()) {
 		pr_err("Don't use store_timestamp in ISR \n");
@@ -172,10 +174,14 @@ static int store_timestamp(struct file *file, const char *buffer,
 		return -EFAULT;
 	}
 
+	if (memchr(buf, '\0', len)) {
+		kfree(buf);
+		kfree(nbuf);
+		return -EINVAL;
+	}
 	buf[len] = 0;
-	if ((len > 0) && (buf[len - 1]== '\n'))
+	if (buf[len - 1] == '\n')
 		buf[len - 1] = 0x20;//replace newline with space
-	written = strnlen(buf, len);
 
 	spin_lock(&rtimestamp_lock);
 	if (_u4TimeStampSize >= MAX_SW_TIMESTAMP_SIZE) {
@@ -192,7 +198,7 @@ static int store_timestamp(struct file *file, const char *buffer,
 	_u4TimeStampSize++;
 	spin_unlock(&rtimestamp_lock);
 
-	return written;
+	return len;
 }
 
 void add_timestamp(char *buffer)

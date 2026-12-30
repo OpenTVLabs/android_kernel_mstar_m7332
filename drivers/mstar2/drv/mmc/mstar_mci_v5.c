@@ -104,6 +104,9 @@ DEFINE_SPINLOCK(fcie_lock);
 #ifndef CONFIG_MMC_MSTAR_NO_WORK_QUEUE
 static U32 u32_ok_cnt = 0;
 #endif
+static u8 u8_retry_cmd = 0;
+static u8 u8_retry_data = 0;
+static bool b_eMMC_NotReady = false;
 static struct workqueue_struct *mci_workqueue = NULL;
 static struct task_struct *sgp_eMMCThread_st = NULL;
 #if 0
@@ -372,8 +375,6 @@ static void mstar_mci_pre_adma_read(struct mstar_mci_host *pMStarHost_st)
         eMMC_die("mstar_mci_pre_adma_read: sglist has more than FCIE_ADMA_DESC_COUNT items. Must change 512 to larger value.\n");
     }
     #endif
-
-    mstar_mci_pre_dma_transfer(pMStarHost_st, pData_st, NULL);
 
     REG_FCIE_W(FCIE_BLK_SIZE, eMMC_SECTOR_512BYTE);
     for(i=0; i<pData_st->sg_len; i++)
@@ -1489,6 +1490,30 @@ static U32 mstar_mci_post_adma_read(struct mstar_mci_host *pMStarHost_st)
     return eMMC_ST_SUCCESS;
 }
 
+static void mstar_mci_fail_request(struct mstar_mci_host *pMStarHost_st)
+{
+    struct mmc_request *pMRQ_st = pMStarHost_st->request;
+
+    pMRQ_st->cmd->error = -EIO;
+
+    if (pMRQ_st->sbc)
+        pMRQ_st->sbc->error = -EIO;
+
+    if (pMRQ_st->data)
+        pMRQ_st->data->error = -EIO;
+
+    u8_retry_cmd = 0;
+    u8_retry_data = 0;
+}
+
+static void mstar_mci_abort_request(struct mstar_mci_host *pMStarHost_st)
+{
+    mstar_mci_fail_request(pMStarHost_st);
+
+    eMMC_UnlockFCIE((U8*)__FUNCTION__);
+    mmc_request_done(pMStarHost_st->mmc, pMStarHost_st->request);
+}
+
 static U32 mstar_mci_dma_write(struct mstar_mci_host *pMStarHost_st)
 {
     struct mmc_command *pCmd_st = pMStarHost_st->cmd;
@@ -1519,8 +1544,6 @@ static U32 mstar_mci_dma_write(struct mstar_mci_host *pMStarHost_st)
         eMMC_die("mstar_mci_pre_adma_read: sglist has more than FCIE_ADMA_DESC_COUNT items. Must change 512 to larger value.\n");
     }
     #endif
-
-    mstar_mci_pre_dma_transfer(pMStarHost_st, pData_st, NULL);
 
     pSG_st = pData_st->sg;
     for(i=0; i<pData_st->sg_len; i++)
@@ -1654,7 +1677,8 @@ static U32 mstar_mci_dma_write(struct mstar_mci_host *pMStarHost_st)
 
     dma_write_end:
     // -----------------------------------
-    if(!pData_st->host_cookie)
+    // an error keeps the mapping until mstar_mci_send_data() has reset the controller
+    if(!err && !pData_st->host_cookie)
     {
         dma_unmap_sg(mmc_dev(pMStarHost_st->mmc), pData_st->sg, (int)pData_st->sg_len, mstar_mci_get_dma_dir(pData_st));
     }
@@ -1924,7 +1948,6 @@ static void mstar_mci_send_data(struct work_struct *work)
     struct mstar_mci_host *pMStarHost_st    = container_of(work, struct mstar_mci_host, async_work);
     struct mmc_command *pCmd_st             = pMStarHost_st->cmd;
     struct mmc_data *pData_st               = pCmd_st->data;
-    static u8 u8_retry_data                 = 0;
     U32 err                                 = eMMC_ST_SUCCESS;
 
 
@@ -1956,7 +1979,12 @@ static void mstar_mci_send_data(struct work_struct *work)
         {
             u8_retry_data++;
             eMMC_FCIE_ErrHandler_ReInit();
-            if((g_eMMCDrv.u8_partition_config & 0x7) == 0x3)	//Disable RPMB retry
+
+            // the controller was reset, so a stalled job can no longer reach the buffer
+            if(!pData_st->host_cookie)
+                dma_unmap_sg(mmc_dev(pMStarHost_st->mmc), pData_st->sg, (int)pData_st->sg_len, mstar_mci_get_dma_dir(pData_st));
+
+            if((g_eMMCDrv.u8_partition_config & 0x7) == 0x3) //Disable RPMB retry
             {
                 u8_retry_data = 0;
                 pMStarHost_st->request->cmd->data->error =-EIO;
@@ -1965,7 +1993,13 @@ static void mstar_mci_send_data(struct work_struct *work)
             }
             else
             {
-                eMMC_FCIE_ErrHandler_Retry();
+                if(eMMC_FCIE_ErrHandler_Retry())
+                {
+                    eMMC_debug(eMMC_DEBUG_LEVEL_ERROR, 1, "eMMC Err: FCIE retry fail\n");
+                    mstar_mci_abort_request(pMStarHost_st);
+                    return;
+                }
+
                 #if defined(ENABLE_EMMC_PRE_DEFINED_BLK) && ENABLE_EMMC_PRE_DEFINED_BLK
                 if( pMStarHost_st->request->sbc)
                     mstar_mci_send_command(pMStarHost_st, pMStarHost_st->request->sbc);
@@ -1978,6 +2012,9 @@ static void mstar_mci_send_data(struct work_struct *work)
         {
             eMMC_dump_mem((U8*)pMStarHost_st->adma_desc_base, (U32)(sizeof(struct _AdmaDescriptor)*(pData_st->sg_len+1)));
             eMMC_FCIE_ErrHandler_Stop();
+
+            if(!pData_st->host_cookie)
+                dma_unmap_sg(mmc_dev(pMStarHost_st->mmc), pData_st->sg, (int)pData_st->sg_len, mstar_mci_get_dma_dir(pData_st));
         }
     }
     else
@@ -2085,9 +2122,9 @@ static void mstar_mci_send_command(struct mstar_mci_host *pMStarHost_st, struct 
     #endif
     u32 u32_sd_ctl      = 0;
     u32 u32_sd_mode     = 0;
-	static  u8  u8_retry_cmd    = 0;
     u8  u8_retry_D0H    = 0;
     struct mmc_data *pData_st;
+    bool nested_stop = pCmd_st == pMStarHost_st->request->stop;
 
     #if defined(ENABLE_eMMC_INTERRUPT_MODE) && ENABLE_eMMC_INTERRUPT_MODE
     unsigned long flags;
@@ -2136,6 +2173,12 @@ static void mstar_mci_send_command(struct mstar_mci_host *pMStarHost_st, struct 
     if(pData_st)
     {
         pData_st->bytes_xfered = 0;
+
+        if (!pData_st->host_cookie && mstar_mci_pre_dma_transfer(pMStarHost_st, pData_st, NULL)) {
+            eMMC_debug(eMMC_DEBUG_LEVEL_ERROR, 1, "eMMC Err: DMA map fail\n");
+            mstar_mci_abort_request(pMStarHost_st);
+            return;
+        }
 
         if (pData_st->flags & MMC_DATA_READ)
         {
@@ -2233,8 +2276,22 @@ static void mstar_mci_send_command(struct mstar_mci_host *pMStarHost_st, struct 
             if(12==pCmd_st->opcode)
             {
                 eMMC_FCIE_ErrHandler_ReInit();
-                eMMC_FCIE_ErrHandler_Retry();
+                err = eMMC_FCIE_ErrHandler_Retry();
 
+                if (err)
+                    eMMC_debug(eMMC_DEBUG_LEVEL_ERROR, 1, "eMMC Err: FCIE retry fail, %Xh\n", err);
+
+                /* Reset is not a CMD12 response. The core retries a standalone stop. */
+                if (!nested_stop) {
+                    mstar_mci_abort_request(pMStarHost_st);
+                    return;
+                }
+                if (err) {
+                    mstar_mci_fail_request(pMStarHost_st);
+                    return;
+                }
+
+                u8_retry_cmd = 0;
                 #if defined(eMMC_RSP_FROM_RAM) && eMMC_RSP_FROM_RAM
                 mstar_mci_completed_command_FromRAM(pMStarHost_st);
                 #endif
@@ -2279,7 +2336,17 @@ static void mstar_mci_send_command(struct mstar_mci_host *pMStarHost_st, struct 
             }
             else {
                 eMMC_FCIE_ErrHandler_ReInit();
-                eMMC_FCIE_ErrHandler_Retry();
+                err = eMMC_FCIE_ErrHandler_Retry();
+
+                // the controller was reset, so a stalled job can no longer reach the buffer
+                if (pData_st && !pData_st->host_cookie)
+                    dma_unmap_sg(mmc_dev(pMStarHost_st->mmc), pData_st->sg, (int)pData_st->sg_len, mstar_mci_get_dma_dir(pData_st));
+
+                if (err) {
+                    eMMC_debug(eMMC_DEBUG_LEVEL_ERROR, 1, "eMMC Err: FCIE retry fail, %Xh\n", err);
+                    mstar_mci_abort_request(pMStarHost_st);
+                    return;
+                }
 
                 u32_ok_cnt = 0;
                 #if defined(ENABLE_EMMC_PRE_DEFINED_BLK) && ENABLE_EMMC_PRE_DEFINED_BLK
@@ -2349,6 +2416,8 @@ static void mstar_mci_send_command(struct mstar_mci_host *pMStarHost_st, struct 
                     mstar_mci_completed_command(pMStarHost_st);
 
                     pCmd_st->error = -ETIMEDOUT;
+                    if (nested_stop)
+                        return;
 
                     eMMC_UnlockFCIE((U8*)__FUNCTION__);
 
@@ -2370,7 +2439,7 @@ static void mstar_mci_send_command(struct mstar_mci_host *pMStarHost_st, struct 
                 //eMMC_debug(0,1,"eMMC: restore IF\n");
                 eMMC_FCIE_ErrHandler_RestoreClk();
             }
-            if( pCmd_st->opcode != 12 )
+            if (!nested_stop)
             {
                 if(pCmd_st->opcode ==6)
                 {
@@ -2432,6 +2501,13 @@ static void mstar_mci_request(struct mmc_host *pMMCHost_st, struct mmc_request *
     }
 
     pMStarHost_st->request = pMRQ_st;
+
+    if (b_eMMC_NotReady) {
+        eMMC_debug(eMMC_DEBUG_LEVEL_ERROR, 0, "eMMC Warn: Invalid IO access, FCIE not initialised\n");
+        mstar_mci_fail_request(pMStarHost_st);
+        mmc_request_done(pMStarHost_st->mmc, pMStarHost_st->request);
+        return;
+    }
 
     // SD command filter
     if( (pMStarHost_st->request->cmd->opcode == 52) ||
@@ -2690,6 +2766,10 @@ static u32 mstar_mci_read_blocks(struct mmc_host *host, u8 *buf, ulong blkaddr, 
 static void mstar_mci_mmc_hw_reset(struct mmc_host *pMMCHost_st)
 {
     U32 u32_err;
+
+    // block layer recovery must not re-initialise a controller that failed to resume
+    if (b_eMMC_NotReady)
+        return;
   
     eMMC_LockFCIE((U8*)__FUNCTION__);
 
@@ -2995,7 +3075,7 @@ static int mstar_mci_execute_tuning(struct mmc_host *host, u32 opcode)
 }
 
 //=======================================================================
-static void mstar_mci_enable(void)
+static s32 mstar_mci_enable(void)
 {
     u32 u32_err;
 
@@ -3020,7 +3100,14 @@ static void mstar_mci_enable(void)
 
     u32_err = eMMC_FCIE_Init();
     if(eMMC_ST_SUCCESS != u32_err)
+    {
         eMMC_debug(eMMC_DEBUG_LEVEL_ERROR,1, "eMMC Err: eMMC_FCIE_Init fail: %Xh \n", u32_err);
+        return -ETIMEDOUT;
+    }
+
+    b_eMMC_NotReady = false;
+
+    return 0;
 }
 
 static void mstar_mci_disable(void)
@@ -3133,8 +3220,11 @@ static s32 mstar_mci_probe(struct platform_device *pDev_st)
 
     // --------------------------------
     eMMC_LockFCIE((U8*)__FUNCTION__);
-    mstar_mci_enable();
+    s32_ret = mstar_mci_enable();
     eMMC_UnlockFCIE((U8*)__FUNCTION__);
+
+    if (s32_ret)
+        return s32_ret;
 
     pMMCHost_st = mmc_alloc_host(sizeof(struct mstar_mci_host), &pDev_st->dev);
     if (!pMMCHost_st)
@@ -3531,7 +3621,22 @@ static s32 mstar_mci_resume(struct platform_device *pDev_st)
 
     u32_err = eMMC_FCIE_Init();
     if(eMMC_ST_SUCCESS != u32_err)
+    {
         eMMC_debug(eMMC_DEBUG_LEVEL_ERROR,1, "eMMC Err: eMMC_FCIE_Init fail: %Xh \n", u32_err);
+
+        // the block layer resumes its queues even when this callback fails
+        b_eMMC_NotReady = true;
+
+        if(u8_IfLock)
+        {
+            u8_IfLock = 0;
+            eMMC_UnlockFCIE((U8*)__FUNCTION__);
+        }
+
+        return -ETIMEDOUT;
+    }
+
+    b_eMMC_NotReady = false;
 
     #endif
 
@@ -3577,6 +3682,7 @@ static struct platform_driver sg_mstar_mci_driver =
 	{
 		.name = DRIVER_NAME,
 		.owner = THIS_MODULE,
+		.suppress_bind_attrs = true,
 #ifdef CONFIG_MP_MSTAR_STR_OF_ORDER
 		.pm = &mstar_mci_pm_ops,
 #endif

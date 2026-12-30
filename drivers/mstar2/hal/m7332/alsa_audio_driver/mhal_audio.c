@@ -218,7 +218,6 @@ static int _mhal_alsa_dma_reader_set_sample_rate(unsigned int sample_rate);
 static int _mhal_alsa_dma_reader_set_channel_mode(unsigned int channel_mode);
 static int _mhal_alsa_dma_reader_get_inused_lines(void);
 static int _mhal_alsa_dma_reader_get_inused_lines_locked(void);
-static int _mhal_alsa_dma_reader_get_avail_lines(void);
 
 /* DMA Reader2 */
 static int _mhal_alsa_dma_reader2_init(void);
@@ -234,7 +233,6 @@ static int _mhal_alsa_dma_reader2_set_sample_rate(unsigned int sample_rate);
 static int _mhal_alsa_dma_reader2_set_channel_mode(unsigned int channel_mode);
 static int _mhal_alsa_dma_reader2_get_inused_lines(void);
 static int _mhal_alsa_dma_reader2_get_inused_lines_locked(void);
-static int _mhal_alsa_dma_reader2_get_avail_lines(void);
 
 /* PCM Playback3 */
 static int _mhal_alsa_pcm_playback3_init(void);
@@ -250,7 +248,6 @@ static int _mhal_alsa_pcm_playback3_set_sample_rate(unsigned int sample_rate);
 static int _mhal_alsa_pcm_playback3_set_channel_mode(unsigned int channel_mode);
 static int _mhal_alsa_pcm_playback3_get_inused_lines(void);
 static int _mhal_alsa_pcm_playback3_get_inused_lines_locked(void);
-static int _mhal_alsa_pcm_playback3_get_avail_lines(void);
 
 /* PCM Playback4 */
 static int _mhal_alsa_pcm_playback4_init(void);
@@ -266,7 +263,6 @@ static int _mhal_alsa_pcm_playback4_set_sample_rate(unsigned int sample_rate);
 static int _mhal_alsa_pcm_playback4_set_channel_mode(unsigned int channel_mode);
 static int _mhal_alsa_pcm_playback4_get_inused_lines(void);
 static int _mhal_alsa_pcm_playback4_get_inused_lines_locked(void);
-static int _mhal_alsa_pcm_playback4_get_avail_lines(void);
 
 /* PCM Playback7 */
 static int _mhal_alsa_pcm_playback7_init(void);
@@ -282,7 +278,6 @@ static int _mhal_alsa_pcm_playback7_set_sample_rate(unsigned int sample_rate);
 static int _mhal_alsa_pcm_playback7_set_channel_mode(unsigned int channel_mode);
 static int _mhal_alsa_pcm_playback7_get_inused_lines(void);
 static int _mhal_alsa_pcm_playback7_get_inused_lines_locked(void);
-static int _mhal_alsa_pcm_playback7_get_avail_lines(void);
 static int _mhal_alsa_pcm_playback7_mmap(struct vm_area_struct *vma);
 
 /* PCM Capture1 */
@@ -1364,6 +1359,35 @@ static int _mhal_alsa_dma_reader_suspend(void)
 	return 0;
 }
 
+/* Hardware reports only complete lines. The first two readers require
+ * level < high_threshold; software readers allow equality.
+ */
+static unsigned int _mhal_alsa_writable(struct MStar_DMA_Reader_Struct *reader,
+				       unsigned int lines, bool strict)
+{
+	unsigned int used = lines * _MAD_BYTES_IN_LINE + reader->remain_size + strict;
+	unsigned int bytes = reader->high_threshold;
+
+	if (used >= bytes)
+		return 0;
+	return (bytes - used) >> (reader->channel_mode == E_MONO);
+}
+
+static unsigned int _mhal_alsa_sw_consumed(struct MStar_DMA_Reader_Struct *reader,
+					   unsigned int lines)
+{
+	unsigned int pending = reader->written_size;
+	unsigned int queued = lines * _MAD_BYTES_IN_LINE;
+
+	/* At empty, retire the final sub-line too. A later write may submit
+	 * that same tail in a complete line, but cannot make it pending twice.
+	 */
+	if (lines)
+		queued += reader->remain_size;
+	reader->written_size = min(pending, queued);
+	return pending - reader->written_size;
+}
+
 /* Write PCM to DMA Reader */
 static unsigned int _mhal_alsa_dma_reader_write(void *buffer, unsigned int bytes)
 {
@@ -1388,7 +1412,7 @@ static unsigned int _mhal_alsa_dma_reader_write(void *buffer, unsigned int bytes
 	copy_size = (dma_reader->channel_mode == E_MONO) ? (bytes * 2) : bytes;
 
 	/* copy data to DMA Reader v2-1 buffer */
-	if ( ((inused_lines * _MAD_BYTES_IN_LINE) + copy_size) < dma_reader->high_threshold) {
+	if (bytes <= _mhal_alsa_writable(dma_reader, inused_lines, true)) {
 		if (dma_reader->channel_mode == E_MONO) {
 			for (loop = 0; loop < copy_lr_sample; loop++) {
 				tmp_bufptr1 = *bufptr++;
@@ -1528,12 +1552,8 @@ static int _mhal_alsa_dma_reader_get(int cmd, unsigned int *param)
 
 		case E_PCM_PLAYBACK_GET_BUFFER_AVAIL_BYTES:
 		{
-			*param = _mhal_alsa_dma_reader_get_avail_lines() * _MAD_BYTES_IN_LINE;
-
-			/* report actual level to driver layer */
-			if (dma_reader->channel_mode == E_MONO) {
-				*param >>= 1;
-			}
+			*param = _mhal_alsa_writable(dma_reader,
+					_mhal_alsa_dma_reader_get_inused_lines(), true);
 
 			break;
 		}
@@ -1657,23 +1677,6 @@ static int _mhal_alsa_dma_reader_get_inused_lines(void)
 	spin_unlock_irqrestore(&g_playback1_account_lock, flags);
 
 	return inused_lines;
-}
-
-/* Get DMA Reader PCM avail bytes */
-static int _mhal_alsa_dma_reader_get_avail_lines(void)
-{
-	struct MStar_DMA_Reader_Struct *dma_reader = &g_dma_reader;
-	int inused_lines = 0;
-	int avail_lines = 0;
-
-	inused_lines = _mhal_alsa_dma_reader_get_inused_lines();
-	avail_lines = (dma_reader->high_threshold / _MAD_BYTES_IN_LINE) - inused_lines;
-	if (avail_lines < 0) {
-		MAD_PRINT(KERN_ERR "Error! Incorrect inused lines %d!\n", inused_lines);
-		avail_lines = 0;
-	}
-
-	return avail_lines;
 }
 
 /* Set smaple rate to DMA Reader */
@@ -2004,7 +2007,7 @@ static unsigned int _mhal_alsa_dma_reader2_write(void *buffer, unsigned int byte
 	copy_size = (dma_reader->channel_mode == E_MONO) ? (bytes * 2) : bytes;
 
 	/* copy data to DMA Reader v2-2 buffer */
-	if ( ((inused_lines * _MAD_BYTES_IN_LINE) + copy_size) < dma_reader->high_threshold) {
+	if (bytes <= _mhal_alsa_writable(dma_reader, inused_lines, true)) {
 		if (dma_reader->channel_mode == E_MONO) {
 			for (loop = 0; loop < copy_lr_sample; loop++) {
 				tmp_bufptr1 = *bufptr++;
@@ -2144,12 +2147,8 @@ static int _mhal_alsa_dma_reader2_get(int cmd, unsigned int *param)
 
 		case E_PCM_PLAYBACK_GET_BUFFER_AVAIL_BYTES:
 		{
-			*param = _mhal_alsa_dma_reader2_get_avail_lines() * _MAD_BYTES_IN_LINE;
-
-			/* report actual level to driver layer */
-			if (dma_reader->channel_mode == E_MONO) {
-				*param >>= 1;
-			}
+			*param = _mhal_alsa_writable(dma_reader,
+					_mhal_alsa_dma_reader2_get_inused_lines(), true);
 
 			break;
 		}
@@ -2273,23 +2272,6 @@ static int _mhal_alsa_dma_reader2_get_inused_lines(void)
 	spin_unlock_irqrestore(&g_playback2_account_lock, flags);
 
 	return inused_lines;
-}
-
-/* Get DMA Reader2 PCM avail bytes */
-static int _mhal_alsa_dma_reader2_get_avail_lines(void)
-{
-	struct MStar_DMA_Reader_Struct *dma_reader = &g_dma_reader2;
-	int inused_lines = 0;
-	int avail_lines = 0;
-
-	inused_lines = _mhal_alsa_dma_reader2_get_inused_lines();
-	avail_lines = (dma_reader->high_threshold / _MAD_BYTES_IN_LINE) - inused_lines;
-	if (avail_lines < 0) {
-		MAD_PRINT(KERN_ERR "Error! Incorrect inused lines %d!\n", inused_lines);
-		avail_lines = 0;
-	}
-
-	return avail_lines;
 }
 
 /* Set smaple rate to DMA Reader2 */
@@ -2604,20 +2586,13 @@ static unsigned int _mhal_alsa_pcm_playback3_write(void *buffer, unsigned int by
 	unsigned int w_ptr_offset = 0;
 	unsigned int copy_lr_sample = 0;
 	unsigned int copy_size = 0;
-	int inused_bytes = 0;
 	int loop = 0;
 
 	copy_lr_sample = bytes / 2; /* L + R samples */
 	copy_size = (pcm_playback->channel_mode == E_MONO) ? (bytes * 2) : bytes;
-	inused_bytes = _mhal_alsa_pcm_playback3_get_inused_lines() * _MAD_BYTES_IN_LINE;
-
-	if (inused_bytes == 0) {
-		MAD_PRINT(KERN_INFO "***** PCM Playback3 Buffer empty !! ***** \n");
-	}
-	else if ((inused_bytes + copy_size) > pcm_playback->high_threshold) {
-		//MAD_PRINT(KERN_INFO "***** PCM Playback3 Buffer full !! *****\n");
+	if (bytes > _mhal_alsa_writable(pcm_playback,
+			_mhal_alsa_pcm_playback3_get_inused_lines(), false))
 		return 0;
-	}
 
 	if (pcm_playback->channel_mode == E_MONO) {
 		for (loop = 0; loop < copy_lr_sample; loop++) {
@@ -2650,7 +2625,8 @@ static unsigned int _mhal_alsa_pcm_playback3_write(void *buffer, unsigned int by
 	/* update PCM playback3 write pointer */
 	w_ptr_offset = pcm_playback->buffer.w_ptr - pcm_playback->buffer.addr;
 	_mhal_alsa_write_mask_reg(0x2D34, 0xFFFF, (w_ptr_offset / _MAD_BYTES_IN_LINE));
-	pcm_playback->written_size += (copy_size - pcm_playback->remain_size);
+	pcm_playback->remain_size = w_ptr_offset % _MAD_BYTES_IN_LINE;
+	pcm_playback->written_size += copy_size;
 	pcm_playback->status = E_START;
 	spin_unlock_irqrestore(&g_playback3_account_lock, flags);
 	/* ensure write pointer can be applied */
@@ -2735,12 +2711,8 @@ static int _mhal_alsa_pcm_playback3_get(int cmd, unsigned int *param)
 
 		case E_PCM_PLAYBACK_GET_BUFFER_AVAIL_BYTES:
 		{
-			*param = _mhal_alsa_pcm_playback3_get_avail_lines() * _MAD_BYTES_IN_LINE;
-
-			/* report actual level to driver layer */
-			if (pcm_playback->channel_mode == E_MONO) {
-				*param >>= 1;
-			}
+			*param = _mhal_alsa_writable(pcm_playback,
+					_mhal_alsa_pcm_playback3_get_inused_lines(), false);
 
 			break;
 		}
@@ -2748,15 +2720,10 @@ static int _mhal_alsa_pcm_playback3_get(int cmd, unsigned int *param)
 		case E_PCM_PLAYBACK_GET_BUFFER_CONSUMED_BYTES:
 		{
 			unsigned long flags;
-			int inused_bytes = 0;
-			int consumed_bytes = 0;
-
 			spin_lock_irqsave(&g_playback3_account_lock, flags);
-			inused_bytes = _mhal_alsa_pcm_playback3_get_inused_lines_locked() * _MAD_BYTES_IN_LINE;
-			consumed_bytes = pcm_playback->written_size - inused_bytes;
-			pcm_playback->written_size = inused_bytes;
+			*param = _mhal_alsa_sw_consumed(pcm_playback,
+					_mhal_alsa_pcm_playback3_get_inused_lines_locked());
 			spin_unlock_irqrestore(&g_playback3_account_lock, flags);
-			*param = consumed_bytes;
 
 			/* report actual level to driver layer */
 			if (pcm_playback->channel_mode == E_MONO) {
@@ -2863,23 +2830,6 @@ static int _mhal_alsa_pcm_playback3_get_inused_lines(void)
 	spin_unlock_irqrestore(&g_playback3_account_lock, flags);
 
 	return inused_lines;
-}
-
-/* Get PCM Playback3 avail bytes */
-static int _mhal_alsa_pcm_playback3_get_avail_lines(void)
-{
-	struct MStar_DMA_Reader_Struct *pcm_playback = &g_pcm_playback3;
-	int inused_lines = 0;
-	int avail_lines = 0;
-
-	inused_lines = _mhal_alsa_pcm_playback3_get_inused_lines();
-	avail_lines = (pcm_playback->buffer.size / _MAD_BYTES_IN_LINE) - inused_lines;
-	if (avail_lines < 0) {
-		MAD_PRINT(KERN_ERR "Error! Incorrect inused lines %d!\n", inused_lines);
-		avail_lines = 0;
-	}
-
-	return avail_lines;
 }
 
 /* Set smaple rate to PCM Playback3 */
@@ -3181,20 +3131,13 @@ static unsigned int _mhal_alsa_pcm_playback4_write(void *buffer, unsigned int by
 	unsigned int w_ptr_offset = 0;
 	unsigned int copy_lr_sample = 0;
 	unsigned int copy_size = 0;
-	int inused_bytes = 0;
 	int loop = 0;
 
 	copy_lr_sample = bytes / 2; /* L + R samples */
 	copy_size = (pcm_playback->channel_mode == E_MONO) ? (bytes * 2) : bytes;
-	inused_bytes = _mhal_alsa_pcm_playback4_get_inused_lines() * _MAD_BYTES_IN_LINE;
-
-	if (inused_bytes == 0) {
-		MAD_PRINT(KERN_INFO "***** PCM Playback4 Buffer empty !! ***** \n");
-	}
-	else if ((inused_bytes + copy_size) > pcm_playback->high_threshold) {
-		//MAD_PRINT(KERN_INFO "***** PCM Playback4 Buffer full !! *****\n");
+	if (bytes > _mhal_alsa_writable(pcm_playback,
+			_mhal_alsa_pcm_playback4_get_inused_lines(), false))
 		return 0;
-	}
 
 	if (pcm_playback->channel_mode == E_MONO) {
 		for (loop = 0; loop < copy_lr_sample; loop++) {
@@ -3227,7 +3170,8 @@ static unsigned int _mhal_alsa_pcm_playback4_write(void *buffer, unsigned int by
 	/* update PCM playback4 write pointer */
 	w_ptr_offset = pcm_playback->buffer.w_ptr - pcm_playback->buffer.addr;
 	_mhal_alsa_write_mask_reg(0x2E24, 0xFFFF, (w_ptr_offset / _MAD_BYTES_IN_LINE));
-	pcm_playback->written_size += (copy_size - pcm_playback->remain_size);
+	pcm_playback->remain_size = w_ptr_offset % _MAD_BYTES_IN_LINE;
+	pcm_playback->written_size += copy_size;
 	pcm_playback->status = E_START;
 	spin_unlock_irqrestore(&g_playback4_account_lock, flags);
 	/* ensure write pointer can be applied */
@@ -3312,12 +3256,8 @@ static int _mhal_alsa_pcm_playback4_get(int cmd, unsigned int *param)
 
 		case E_PCM_PLAYBACK_GET_BUFFER_AVAIL_BYTES:
 		{
-			*param = _mhal_alsa_pcm_playback4_get_avail_lines() * _MAD_BYTES_IN_LINE;
-
-			/* report actual level to driver layer */
-			if (pcm_playback->channel_mode == E_MONO) {
-				*param >>= 1;
-			}
+			*param = _mhal_alsa_writable(pcm_playback,
+					_mhal_alsa_pcm_playback4_get_inused_lines(), false);
 
 			break;
 	}
@@ -3325,15 +3265,10 @@ static int _mhal_alsa_pcm_playback4_get(int cmd, unsigned int *param)
 		case E_PCM_PLAYBACK_GET_BUFFER_CONSUMED_BYTES:
 		{
 			unsigned long flags;
-			int inused_bytes = 0;
-			int consumed_bytes = 0;
-
 			spin_lock_irqsave(&g_playback4_account_lock, flags);
-			inused_bytes = _mhal_alsa_pcm_playback4_get_inused_lines_locked() * _MAD_BYTES_IN_LINE;
-			consumed_bytes = pcm_playback->written_size - inused_bytes;
-			pcm_playback->written_size = inused_bytes;
+			*param = _mhal_alsa_sw_consumed(pcm_playback,
+					_mhal_alsa_pcm_playback4_get_inused_lines_locked());
 			spin_unlock_irqrestore(&g_playback4_account_lock, flags);
-			*param = consumed_bytes;
 
 			/* report actual level to driver layer */
 			if (pcm_playback->channel_mode == E_MONO) {
@@ -3439,23 +3374,6 @@ static int _mhal_alsa_pcm_playback4_get_inused_lines(void)
 	spin_unlock_irqrestore(&g_playback4_account_lock, flags);
 
 	return inused_lines;
-}
-
-/* Get PCM Playback4 avail bytes */
-static int _mhal_alsa_pcm_playback4_get_avail_lines(void)
-{
-	struct MStar_DMA_Reader_Struct *pcm_playback = &g_pcm_playback4;
-	int inused_lines = 0;
-	int avail_lines = 0;
-
-	inused_lines = _mhal_alsa_pcm_playback4_get_inused_lines();
-	avail_lines = (pcm_playback->buffer.size / _MAD_BYTES_IN_LINE) - inused_lines;
-	if (avail_lines < 0) {
-		MAD_PRINT(KERN_ERR "Error! Incorrect inused lines %d!\n", inused_lines);
-		avail_lines = 0;
-	}
-
-	return avail_lines;
 }
 
 /* Set smaple rate to PCM Playback4 */
@@ -3682,20 +3600,13 @@ static unsigned int _mhal_alsa_pcm_playback7_write(void *buffer, unsigned int by
 	unsigned int w_ptr_offset = 0;
 	unsigned int copy_lr_sample = 0;
 	unsigned int copy_size = 0;
-	int inused_bytes = 0;
 	int loop = 0;
 
 	copy_lr_sample = bytes / 2; /* L + R samples */
 	copy_size = (pcm_playback->channel_mode == E_MONO) ? (bytes * 2) : bytes;
-	inused_bytes = _mhal_alsa_pcm_playback7_get_inused_lines() * _MAD_BYTES_IN_LINE;
-
-	if (inused_bytes == 0) {
-		MAD_PRINT(KERN_INFO "***** PCM Playback7 Buffer empty !! ***** \n");
-	}
-	else if ((inused_bytes + copy_size) > pcm_playback->high_threshold) {
-		//MAD_PRINT(KERN_INFO "***** PCM Playback7 Buffer full !! *****\n");
+	if (bytes > _mhal_alsa_writable(pcm_playback,
+			_mhal_alsa_pcm_playback7_get_inused_lines(), false))
 		return 0;
-	}
 
 	if (pcm_playback->channel_mode == E_MONO) {
 		for (loop = 0; loop < copy_lr_sample; loop++) {
@@ -3728,7 +3639,8 @@ static unsigned int _mhal_alsa_pcm_playback7_write(void *buffer, unsigned int by
 	/* update PCM playback7 write pointer */
 	w_ptr_offset = pcm_playback->buffer.w_ptr - pcm_playback->buffer.addr;
 	_mhal_alsa_write_mask_reg(0x2D3C, 0xFFFF, (w_ptr_offset / _MAD_BYTES_IN_LINE));
-	pcm_playback->written_size += (copy_size - pcm_playback->remain_size);
+	pcm_playback->remain_size = w_ptr_offset % _MAD_BYTES_IN_LINE;
+	pcm_playback->written_size += copy_size;
 	pcm_playback->status = E_START;
 	spin_unlock_irqrestore(&g_playback7_account_lock, flags);
 	/* ensure write pointer can be applied */
@@ -3813,12 +3725,8 @@ static int _mhal_alsa_pcm_playback7_get(int cmd, unsigned int *param)
 
 		case E_PCM_PLAYBACK_GET_BUFFER_AVAIL_BYTES:
 		{
-			*param = _mhal_alsa_pcm_playback7_get_avail_lines() * _MAD_BYTES_IN_LINE;
-
-			/* report actual level to driver layer */
-			if (pcm_playback->channel_mode == E_MONO) {
-				*param >>= 1;
-			}
+			*param = _mhal_alsa_writable(pcm_playback,
+					_mhal_alsa_pcm_playback7_get_inused_lines(), false);
 
 			break;
 	}
@@ -3826,15 +3734,12 @@ static int _mhal_alsa_pcm_playback7_get(int cmd, unsigned int *param)
 		case E_PCM_PLAYBACK_GET_BUFFER_CONSUMED_BYTES:
 		{
 			unsigned long flags;
-			int inused_bytes = 0;
 			int consumed_bytes = 0;
 
 			spin_lock_irqsave(&g_playback7_account_lock, flags);
 			if (pcm_playback->mmap_flag == 0) {
-				inused_bytes = _mhal_alsa_pcm_playback7_get_inused_lines_locked() * _MAD_BYTES_IN_LINE;
-				consumed_bytes = pcm_playback->written_size - inused_bytes;
-				pcm_playback->written_size = inused_bytes;
-				*param = consumed_bytes;
+				*param = _mhal_alsa_sw_consumed(pcm_playback,
+						_mhal_alsa_pcm_playback7_get_inused_lines_locked());
 
 				/* report actual level to driver layer */
 				if (pcm_playback->channel_mode == E_MONO) {
@@ -3962,23 +3867,6 @@ static int _mhal_alsa_pcm_playback7_get_inused_lines(void)
 	spin_unlock_irqrestore(&g_playback7_account_lock, flags);
 
 	return inused_lines;
-}
-
-/* Get PCM Playback7 avail bytes */
-static int _mhal_alsa_pcm_playback7_get_avail_lines(void)
-{
-	struct MStar_DMA_Reader_Struct *pcm_playback = &g_pcm_playback7;
-	int inused_lines = 0;
-	int avail_lines = 0;
-
-	inused_lines = _mhal_alsa_pcm_playback7_get_inused_lines();
-	avail_lines = (pcm_playback->buffer.size / _MAD_BYTES_IN_LINE) - inused_lines;
-	if (avail_lines < 0) {
-		MAD_PRINT(KERN_ERR "Error! Incorrect inused lines %d!\n", inused_lines);
-		avail_lines = 0;
-	}
-
-	return avail_lines;
 }
 
 /* Set smaple rate to PCM Playback7 */

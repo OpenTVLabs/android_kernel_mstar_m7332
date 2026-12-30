@@ -59,6 +59,8 @@
 #include <linux/sysfs.h>
 #include <linux/perf_event.h>
 #include <linux/hw_breakpoint.h>
+#include <linux/irqflags.h>
+#include <linux/rcupdate.h>
 #include <linux/sched.h>
 #include <linux/cpu_pm.h>
 #include <linux/smp.h>
@@ -714,13 +716,16 @@ static void wbp_handler(struct perf_event *wbp,struct perf_sample_data *data,str
     wbp_info=get_global_event_info(wbp);
     if(!wbp_info)
     {
+        unsigned long flags;
+
         pr_err("can not find the wbp %p\n",wbp);
+        local_irq_save(flags);
         #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 8, 0)
         __perf_event_disable(wbp);
         #else
         perf_event_disable_local(wbp);
         #endif
-        wbp_info->enable_map &=~(1U<<cpu);
+        local_irq_restore(flags);
         put_cpu();
         return;
     }
@@ -1017,6 +1022,8 @@ static void _unregister_wp_bp(unsigned long addr)
     write_unlock(&access_wp_lock);
     if(found)
     {
+        /* ARM callbacks holding metadata under RCU may still reinstall the breakpoint. */
+        synchronize_rcu();
         unregister_wide_hw_breakpoint(new_wbp_info->wbp);
         if(new_wbp_info->saved_data)
         {

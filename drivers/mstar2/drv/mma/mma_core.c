@@ -929,6 +929,15 @@ int __mma_free_iova_internal(const char *space_tag)
 	return 0;
 }
 
+static void mma_kmap_end_cpu_access(struct dma_buf *db, unsigned long offset, size_t len)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4,9,32)
+    dma_buf_end_cpu_access(db, DMA_BIDIRECTIONAL);
+#else
+    dma_buf_end_cpu_access(db, offset, len, DMA_BIDIRECTIONAL);
+#endif
+}
+
 void* __mma_kmap_internel(struct dma_buf *db, unsigned long offset, size_t len)
 {
     int ret;
@@ -945,18 +954,17 @@ void* __mma_kmap_internel(struct dma_buf *db, unsigned long offset, size_t len)
     }
 
     vaddr = dma_buf_kmap(db, page_offset);
+    if (IS_ERR_OR_NULL(vaddr)) {
+        mma_kmap_end_cpu_access(db, offset, len);
+        return NULL;
+    }
     return vaddr;
 }
 
 int __mma_kunmap_internel(struct dma_buf *db, void* vaddr, size_t len)
 {
     dma_buf_kunmap(db, 0, vaddr);
-
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4,9,32)
-    dma_buf_end_cpu_access(db, DMA_BIDIRECTIONAL);
-#else
-    dma_buf_end_cpu_access(db, 0, len, DMA_BIDIRECTIONAL);
-#endif
+    mma_kmap_end_cpu_access(db, 0, len);
 
     return 0;
 }

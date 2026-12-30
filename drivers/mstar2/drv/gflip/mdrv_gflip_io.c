@@ -64,6 +64,7 @@
 //=============================================================================
 #include <linux/version.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/kernel.h>
 #include <linux/fs.h>
 #include <asm/io.h>
@@ -157,7 +158,6 @@ typedef struct
     int s32Major;
     int s32Minor;
     int refCnt;
-    int refIndex;
     struct cdev cdev;
     struct file_operations fops;
 }GFLIP_DEV;
@@ -167,7 +167,6 @@ static GFLIP_DEV _devGFLIP =
     .s32Major = MDRV_MAJOR_GFLIP,
     .s32Minor = MDRV_MINOR_GFLIP,
     .refCnt = 0,
-    .refIndex =0,
     .cdev =
     {
         .kobj = {.name= MDRV_NAME_GFLIP, },
@@ -191,7 +190,8 @@ struct
     MS_U32    u32GOPIdx;
 }_filpGopIdxGFLIP[MAX_FILE_HANDLE_SUPPRT];
 MS_U16  g_u16GOPRefCnt[MAX_GOP_SUPPORT];
-MS_BOOL bfilpGopIdx = FALSE;
+static DEFINE_MUTEX(gflip_ref_lock);
+static bool gflip_kernel_ref[MAX_GOP_SUPPORT];
 
 #ifdef CONFIG_MSTAR_UDEV_NODE
 static struct class *gflip_class;
@@ -249,45 +249,23 @@ EXPORT_SYMBOL(bStrEnableIRQFlag);
 //-------------------------------------------------------------------------------------------------
 MS_U32 _MDrv_GFLIPIO_Init(MS_U32 u32GopIdx)
 {
-    MS_U16 u16Idx, u16AllocIdx=MAX_FILE_HANDLE_SUPPRT;
-    MS_U16 i = 0;
+    int ret = 0;
 
-    //bfilpGopIdx Init
-    if(bfilpGopIdx == FALSE)
-    {
-        for(i=0;i<MAX_FILE_HANDLE_SUPPRT;i++)
-        {
-            _filpGopIdxGFLIP[i].u32GOPIdx = GFLIP_GOP_IDX_INVALID;
-        }
-        bfilpGopIdx = TRUE;
-    }
-
-    if(MAX_GOP_SUPPORT<= u32GopIdx)
-    {
+    if (u32GopIdx >= MAX_GOP_SUPPORT)
         return -EFAULT;
-    }
 
-    if(_devGFLIP.refIndex!=0)
-    {
-        for(u16Idx=0; u16Idx<MAX_FILE_HANDLE_SUPPRT; u16Idx++)
-        {
-            if(_filpGopIdxGFLIP[u16Idx].u32GOPIdx==u32GopIdx)
-            {//already init:
-                return 0;
-            }
+    /* A kernel reference has no file and must not alias a free file slot. */
+    mutex_lock(&gflip_ref_lock);
+    if (!gflip_kernel_ref[u32GopIdx]) {
+        if (!g_u16GOPRefCnt[u32GopIdx] && !MDrv_GFLIP_Init(u32GopIdx))
+            ret = -EFAULT;
+        else {
+            gflip_kernel_ref[u32GopIdx] = true;
+            g_u16GOPRefCnt[u32GopIdx]++;
         }
     }
-    printk("PEIFEN   [%s][%d] u16Idx=%d,u16AllocIdx=%d ; u32GopIdx=%d \n",__FUNCTION__,__LINE__,_devGFLIP.refIndex, u16AllocIdx,u32GopIdx);
-    _filpGopIdxGFLIP[_devGFLIP.refIndex].u32GOPIdx = u32GopIdx;
-    //GFLIPIO_ASSERT(g_u16GOPRefCnt[u32GopIdx] >= 0);
-
-    if(++g_u16GOPRefCnt[u32GopIdx] > 1)
-    {
-         return 0;
-    }
-    _devGFLIP.refIndex++;
-
-    return MDrv_GFLIP_Init(u32GopIdx)? 0 : (-EFAULT);
+    mutex_unlock(&gflip_ref_lock);
+    return ret;
 }
 
 
@@ -295,6 +273,7 @@ int _MDrv_GFLIPIO_IOC_Init(struct file *filp, unsigned long arg)
 {
     MS_U32 u32GopIdx;
     MS_U16 u16Idx, u16AllocIdx=MAX_FILE_HANDLE_SUPPRT;
+    int ret = 0;
 
     if(__get_user(u32GopIdx, (MS_U32 __user *)arg))
     {
@@ -306,11 +285,12 @@ int _MDrv_GFLIPIO_IOC_Init(struct file *filp, unsigned long arg)
         return -EFAULT;
     }
 
+    mutex_lock(&gflip_ref_lock);
     for(u16Idx=0; u16Idx<MAX_FILE_HANDLE_SUPPRT; u16Idx++)
     {
         if(_filpGopIdxGFLIP[u16Idx].filp==filp && _filpGopIdxGFLIP[u16Idx].u32GOPIdx==u32GopIdx)
         {//already init:
-            return 0;
+            goto out;
         }
 
         if(u16AllocIdx==MAX_FILE_HANDLE_SUPPRT && NULL==_filpGopIdxGFLIP[u16Idx].filp)
@@ -319,21 +299,19 @@ int _MDrv_GFLIPIO_IOC_Init(struct file *filp, unsigned long arg)
         }
     }
 
-    if(MAX_FILE_HANDLE_SUPPRT<=u16AllocIdx)
+    if (u16AllocIdx == MAX_FILE_HANDLE_SUPPRT ||
+        (!g_u16GOPRefCnt[u32GopIdx] && !MDrv_GFLIP_Init(u32GopIdx)))
     {
-        return -EFAULT;
+        ret = -EFAULT;
+        goto out;
     }
 
     _filpGopIdxGFLIP[u16AllocIdx].filp = filp;
     _filpGopIdxGFLIP[u16AllocIdx].u32GOPIdx = u32GopIdx;
-    //GFLIPIO_ASSERT(g_u16GOPRefCnt[u32GopIdx] >= 0);
-
-    if(++g_u16GOPRefCnt[u32GopIdx] > 1)
-    {
-         return 0;
-    }
-
-    return MDrv_GFLIP_Init(u32GopIdx) ? 0 : (-EFAULT);
+    g_u16GOPRefCnt[u32GopIdx]++;
+out:
+    mutex_unlock(&gflip_ref_lock);
+    return ret;
 }
 
 /********************************************************
@@ -401,45 +379,33 @@ int _MDrv_GFLIPIO_IOC_SetTLB3DFlipInfo(struct file *filp, unsigned long arg)
 int _MDrv_GFLIPIO_IOC_SetMultiFlipInfo(struct file *filp, unsigned long arg)
 {
     MS_GFLIP_MULTIINFO stMultiFlipInfo;
+    MS_GFLIP_MULTIINFO __user *batch = (void __user *)arg;
+    MS_BOOL valid;
 
-    if(copy_from_user(&stMultiFlipInfo, (MS_GFLIP_MULTIINFO __user *)arg, sizeof(MS_GFLIP_MULTIINFO)))
-    {
-        return EFAULT;
-    }
+    if (copy_from_user(&stMultiFlipInfo, batch, sizeof(stMultiFlipInfo)))
+        return -EFAULT;
 
-    if (_MDrv_GFLIP_SetMultiFlipInfo(&stMultiFlipInfo))
-    {
-        __put_user(stMultiFlipInfo.astGopInfo[0].u32QEntry, &(((MS_GFLIP_INFO __user *)arg)->u32QEntry));
-        __put_user(stMultiFlipInfo.astGopInfo[0].u32Result, &(((MS_GFLIP_INFO __user *)arg)->u32Result));
-	    return 0;
-    }
-    else
-    {
-        // The return value is not so appropriate.
-        return EFAULT;
-    }
+    valid = _MDrv_GFLIP_SetMultiFlipInfo(&stMultiFlipInfo);
+    if (put_user(stMultiFlipInfo.astGopInfo[0].u32QEntry, &batch->astGopInfo[0].u32QEntry) ||
+        put_user(stMultiFlipInfo.astGopInfo[0].u32Result, &batch->astGopInfo[0].u32Result))
+        return -EFAULT;
+    return valid ? 0 : -EINVAL;
 }
 
 int _MDrv_GFLIPIO_IOC_SetTLBMultiFlipInfo(struct file *filp, unsigned long arg)
 {
     MS_TLB_GFLIP_MULTIINFO stTLBMultiFlipInfo;
+    MS_TLB_GFLIP_MULTIINFO __user *batch = (void __user *)arg;
+    MS_BOOL valid;
 
-    if(copy_from_user(&stTLBMultiFlipInfo, (MS_TLB_GFLIP_MULTIINFO __user *)arg, sizeof(MS_TLB_GFLIP_MULTIINFO)))
-    {
-        return EFAULT;
-    }
+    if (copy_from_user(&stTLBMultiFlipInfo, batch, sizeof(stTLBMultiFlipInfo)))
+        return -EFAULT;
 
-    if (_MDrv_GFLIP_SetTLBMultiFlipInfo(&stTLBMultiFlipInfo))
-    {
-        __put_user(stTLBMultiFlipInfo.astTLBGopInfo[0].u32QEntry, &(((MS_TLB_GFLIP_3DINFO __user *)arg)->u32QEntry));
-        __put_user(stTLBMultiFlipInfo.astTLBGopInfo[0].u32Result, &(((MS_TLB_GFLIP_3DINFO __user *)arg)->u32Result));
-	    return 0;
-    }
-    else
-    {
-        // The return value is not so appropriate.
-        return EFAULT;
-    }
+    valid = _MDrv_GFLIP_SetTLBMultiFlipInfo(&stTLBMultiFlipInfo);
+    if (put_user(stTLBMultiFlipInfo.astTLBGopInfo[0].u32QEntry, &batch->astTLBGopInfo[0].u32QEntry) ||
+        put_user(stTLBMultiFlipInfo.astTLBGopInfo[0].u32Result, &batch->astTLBGopInfo[0].u32Result))
+        return -EFAULT;
+    return valid ? 0 : -EINVAL;
 }
 
 #endif
@@ -1135,16 +1101,9 @@ int _MDrv_GFLIPIO_Open(struct inode *inode, struct file *filp)
 {
     GFLIPIO_KDBG("[GFLIP] GFLIP DRIVER OPEN\n");
 
-    GFLIPIO_ASSERT(_devGFLIP.refCnt>=0);
-#if ( defined (CONFIG_MSTAR_NEW_FLIP_FUNCTION_ENABLE))
-    GFLIPIO_KDBG("[GFLIP] New flip function enable\n");
-    printk(KERN_ALERT"[%s,%d][pid:%d][name:%s]_devGFLIP.refCnt=%d\n",__func__,__LINE__,current->pid,current->comm,_devGFLIP.refCnt);
-    if(_devGFLIP.refCnt == 0)//Init timier when first open gflip
-    {
-        MDrv_GFLIP_InitTimer();
-    }
-#endif
-    _devGFLIP.refCnt++;
+    mutex_lock(&gflip_ref_lock);
+    WRITE_ONCE(_devGFLIP.refCnt, _devGFLIP.refCnt + 1);
+    mutex_unlock(&gflip_ref_lock);
     return 0;
 }
 
@@ -1154,6 +1113,7 @@ int _MDrv_GFLIPIO_Release(struct inode *inode, struct file *filp)
 
     GFLIPIO_KDBG("[GFLIP] GFLIP DRIVER CLOSE\n");
 
+    mutex_lock(&gflip_ref_lock);
     GFLIPIO_ASSERT(_devGFLIP.refCnt>0);
 
     for(u32Idx=0; u32Idx<MAX_FILE_HANDLE_SUPPRT; u32Idx++)
@@ -1173,7 +1133,8 @@ int _MDrv_GFLIPIO_Release(struct inode *inode, struct file *filp)
         _filpGopIdxGFLIP[u32Idx].filp = NULL;
      }
 
-    _devGFLIP.refCnt--;
+    WRITE_ONCE(_devGFLIP.refCnt, _devGFLIP.refCnt - 1);
+    mutex_unlock(&gflip_ref_lock);
 
     return 0;
 }
@@ -1241,7 +1202,7 @@ long _MDrv_GFLIPIO_IOCtl(struct file *filp, U32 u32Cmd, unsigned long u32Arg)
 {
     int err = 0;
     int retval = 0;
-    if(_devGFLIP.refCnt <= 0)
+    if(READ_ONCE(_devGFLIP.refCnt) <= 0)
     {
         return -EFAULT;
     }
@@ -1495,6 +1456,9 @@ int _MDrv_GFLIPIO_ModuleInit(void)
     memset(_filpGopIdxGFLIP, 0, sizeof(_filpGopIdxGFLIP));
     memset(g_u16GOPRefCnt, 0, sizeof(g_u16GOPRefCnt));
     spin_lock_init(&spinlock_gflip);
+#ifdef CONFIG_MSTAR_NEW_FLIP_FUNCTION_ENABLE
+    MDrv_GFLIP_InitTimer();
+#endif
     if(_devGFLIP.s32Major)
     {
         dev = MKDEV(_devGFLIP.s32Major, _devGFLIP.s32Minor);
@@ -1535,11 +1499,6 @@ int _MDrv_GFLIPIO_ModuleInit(void)
 #endif
 
     platform_driver_register(&Mstar_gflip_driver);
-
-#if ( defined (CONFIG_MSTAR_NEW_FLIP_FUNCTION_ENABLE))
-    printk(KERN_ALERT"[%s,%d][pid:%d][name:%s]_devGFLIP.refCnt=%d\n",__func__,__LINE__,current->pid,current->comm,_devGFLIP.refCnt);
-    MDrv_GFLIP_InitTimer();
-#endif
 
     return 0;
 }

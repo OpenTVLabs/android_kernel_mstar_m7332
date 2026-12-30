@@ -200,6 +200,7 @@ static int _mdrv_alsa_remove(void);
  */
 /* MStar Audio DSP */
 static bool driver_has_installed = MAD_FALSE;
+static DEFINE_SPINLOCK(mad_device_lock);
 static struct MStar_Device_Struct *MAD_Chip[MSTAR_SND_CARDS] = {NULL};
 static struct snd_card *MAD_SND_Card[MSTAR_SND_CARDS] = {NULL};
 static unsigned char MAD_Capability[MAD_MAX_DEVICES][2] = {
@@ -244,7 +245,7 @@ static unsigned int MAD_Capture_default_rates[] = {
 
 /* Default hardware settings of ALSA PCM playback */
 static struct snd_pcm_hardware MAD_Playback_default_HW = {
-	.info = (SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_BLOCK_TRANSFER | SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID),
+	.info = (SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_BLOCK_TRANSFER),
 	.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S32_LE | SNDRV_PCM_FMTBIT_S32_BE,
 	.rates = SNDRV_PCM_RATE_CONTINUOUS | SNDRV_PCM_RATE_8000_48000,
 	.rate_min = 8000,
@@ -913,12 +914,7 @@ static int _mdrv_alsa_playback_open(struct snd_pcm_substream *substream)
 
 	mutex_lock(&madchip_runtime->mutex_lock);
 
-	if (madchip->active_playback_devices == MAD_MAX_DEVICES) {
-		MAD_PRINT(KERN_ERR "Error! no more availabe device, try again later\n");
-		mutex_unlock(&madchip_runtime->mutex_lock);
-		return -EBUSY;
-	}
-	else if (madchip_runtime->active_substreams == madchip_runtime->max_substreams) {
+	if (madchip_runtime->active_substreams == madchip_runtime->max_substreams) {
 		MAD_PRINT(KERN_ERR "Error! no more availabe substream, try again later\n");
 		mutex_unlock(&madchip_runtime->mutex_lock);
 		return -EBUSY;
@@ -930,6 +926,8 @@ static int _mdrv_alsa_playback_open(struct snd_pcm_substream *substream)
 		mutex_unlock(&madchip_runtime->mutex_lock);
 		return err;
 	}
+	if (madchip_runtime->ops.mmap && madchip_runtime->ops.open)
+		madchip_hardware.info |= SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID;
 
 	if ((err = _mdrv_alsa_set_default_constraint_list(madchip_constraints_list, SNDRV_PCM_STREAM_PLAYBACK)) < 0) {
 		MAD_PRINT(KERN_ERR "Error(%d)! set default constraint list fail!\n", err);
@@ -1010,7 +1008,9 @@ static int _mdrv_alsa_playback_open(struct snd_pcm_substream *substream)
 	runtime->private_free = NULL;
 
 	if (madchip_runtime->active_substreams == 0) {
+		spin_lock(&mad_device_lock);
 		madchip->active_playback_devices++;
+		spin_unlock(&mad_device_lock);
 
 		spin_lock_init(&madchip_runtime->spin_lock);
 		_mdrv_alsa_timer_open(&madchip_runtime->timer, (unsigned long)&madchip->pcm_playback[substream->pcm->device], (void *)_mdrv_alsa_playback_monitor);
@@ -1047,12 +1047,7 @@ static int _mdrv_alsa_playback_close(struct snd_pcm_substream *substream)
 	MAD_PRINT(KERN_INFO "Close '%s'(%d) of MStar ALSA playback device\n", substream->name, substream->number);
 
 	mutex_lock(&madchip_runtime->mutex_lock);
-	if (madchip->active_playback_devices == 0) {
-		MAD_PRINT(KERN_ERR "Error! no device is in active\n");
-		mutex_unlock(&madchip_runtime->mutex_lock);
-		return -ENODEV;
-	}
-	else if (madchip_runtime->active_substreams == 0) {
+	if (madchip_runtime->active_substreams == 0) {
 		MAD_PRINT(KERN_ERR "Error! no substream is in active\n");
 		mutex_unlock(&madchip_runtime->mutex_lock);
 		return -ENODEV;
@@ -1076,7 +1071,9 @@ static int _mdrv_alsa_playback_close(struct snd_pcm_substream *substream)
 	}
 
 	if (madchip_runtime->active_substreams == 0) {
+		spin_lock(&mad_device_lock);
 		madchip->active_playback_devices--;
+		spin_unlock(&mad_device_lock);
 
 		_mdrv_alsa_timer_close(&madchip_runtime->timer);
 
@@ -1296,6 +1293,9 @@ static snd_pcm_uframes_t _mdrv_alsa_playback_pointer(struct snd_pcm_substream *s
 	if (READ_ONCE(madchip_runtime->runtime_status) == E_START) {
 		if (madchip_runtime->ops.get) {
 			madchip_runtime->ops.get(E_PCM_PLAYBACK_GET_BUFFER_CONSUMED_BYTES, &madchip_runtime->buffer[substream_no].consumed_size);
+			if (runtime->access == SNDRV_PCM_ACCESS_RW_INTERLEAVED &&
+			    runtime->sample_bits == 32)
+				madchip_runtime->buffer[substream_no].consumed_size *= 2;
 			consumed_pcm_samples = bytes_to_frames(runtime, madchip_runtime->buffer[substream_no].consumed_size);
 		}
 	}
@@ -1422,9 +1422,12 @@ static int _mdrv_alsa_playback_copy(struct snd_pcm_substream *substream, int cha
 	period_size -= period_size % frame_bytes;
 	if (!period_size)
 		return -EIO;
-	if ((substream->f_flags & O_NONBLOCK) &&
-	    hardware_bytes > madchip_runtime->buffer[substream_no].avail_size)
-		return -EAGAIN;
+	if (substream->f_flags & O_NONBLOCK) {
+		if (hardware_bytes > madchip_runtime->buffer[substream_no].avail_size)
+			return -EAGAIN;
+		/* M7332 writes are all-or-nothing; ALSA cannot account a prefix. */
+		period_size = request_size;
+	}
 
 	while (copied_size < request_size) {
 		unsigned int chunk = min(request_size - copied_size, period_size);
@@ -1722,6 +1725,30 @@ out:
 	return ret;
 }
 
+static bool _mdrv_alsa_capture_rearm(struct MStar_Runtime_Struct *rt)
+{
+	struct snd_pcm_substream *s = rt->substreams[0].substream;
+	unsigned long flags;
+	bool running;
+
+	snd_pcm_stream_lock_irqsave(s, flags);
+	running = READ_ONCE(rt->runtime_status) == E_START && snd_pcm_running(s);
+	if (running)
+		mod_timer(&rt->timer, jiffies + 1);
+	snd_pcm_stream_unlock_irqrestore(s, flags);
+	return running;
+}
+
+static void _mdrv_alsa_capture_monitor(struct timer_list *timer)
+{
+	struct MStar_Runtime_Struct *rt = from_timer(rt, timer, timer);
+	snd_pcm_sframes_t delay;
+
+	/* DELAY polls hw_ptr and wakes ALSA waiters without claiming a period. */
+	if (_mdrv_alsa_capture_rearm(rt))
+		snd_pcm_kernel_ioctl(rt->substreams[0].substream, SNDRV_PCM_IOCTL_DELAY, &delay);
+}
+
 static int _mdrv_alsa_capture_open(struct snd_pcm_substream *substream)
 {
 	struct MStar_Device_Struct *madchip = snd_pcm_substream_chip(substream);
@@ -1736,12 +1763,7 @@ static int _mdrv_alsa_capture_open(struct snd_pcm_substream *substream)
 
 	mutex_lock(&madchip_runtime->mutex_lock);
 
-	if (madchip->active_capture_devices == MAD_MAX_DEVICES) {
-		MAD_PRINT(KERN_ERR "Error! no more availabe device, try again later\n");
-		mutex_unlock(&madchip_runtime->mutex_lock);
-		return -EBUSY;
-	}
-	else if (madchip_runtime->active_substreams == madchip_runtime->max_substreams) {
+	if (madchip_runtime->active_substreams == madchip_runtime->max_substreams) {
 		MAD_PRINT(KERN_ERR "Error! no more availabe substream, try again later\n");
 		mutex_unlock(&madchip_runtime->mutex_lock);
 		return -EBUSY;
@@ -1808,7 +1830,10 @@ static int _mdrv_alsa_capture_open(struct snd_pcm_substream *substream)
 	runtime->private_free = NULL;
 
 	if (madchip_runtime->active_substreams == 0) {
+		spin_lock(&mad_device_lock);
 		madchip->active_capture_devices++;
+		spin_unlock(&mad_device_lock);
+		timer_setup(&madchip_runtime->timer, _mdrv_alsa_capture_monitor, 0);
 	}
 	madchip_runtime->active_substreams++;
 
@@ -1839,17 +1864,13 @@ static int _mdrv_alsa_capture_close(struct snd_pcm_substream *substream)
 
 	mutex_lock(&madchip_runtime->mutex_lock);
 
-	if (madchip->active_capture_devices == 0) {
-		MAD_PRINT(KERN_ERR "Error! no device is in active\n");
-		mutex_unlock(&madchip_runtime->mutex_lock);
-		return -ENODEV;
-	}
-	else if (madchip_runtime->active_substreams == 0) {
+	if (madchip_runtime->active_substreams == 0) {
 		MAD_PRINT(KERN_ERR "Error! no substream is in active\n");
 		mutex_unlock(&madchip_runtime->mutex_lock);
 		return -ENODEV;
 	}
 
+	_mdrv_alsa_timer_close(&madchip_runtime->timer);
 	madchip_runtime->active_substreams--;
 
 	/* Reset some variables */
@@ -1863,7 +1884,9 @@ static int _mdrv_alsa_capture_close(struct snd_pcm_substream *substream)
 	}
 
 	if (madchip_runtime->active_substreams == 0) {
+		spin_lock(&mad_device_lock);
 		madchip->active_capture_devices--;
+		spin_unlock(&mad_device_lock);
 
 		memset(&madchip_runtime->monitor, 0x00, sizeof(struct MStar_Monitor_Struct));
 
@@ -1975,6 +1998,11 @@ static int _mdrv_alsa_capture_trigger(struct snd_pcm_substream *substream, int c
 	struct MStar_Runtime_Struct *madchip_runtime = &madchip->pcm_capture[substream->pcm->device];
 	int substream_no = substream->number;
 	int err = 0;
+	bool start = cmd == SNDRV_PCM_TRIGGER_START || cmd == SNDRV_PCM_TRIGGER_RESUME ||
+		     cmd == SNDRV_PCM_TRIGGER_PAUSE_RELEASE;
+
+	if (start && READ_ONCE(madchip_runtime->runtime_status) != E_START)
+		return -EPIPE;
 
 	switch(cmd) {
 		case SNDRV_PCM_TRIGGER_STOP:
@@ -2027,6 +2055,13 @@ static int _mdrv_alsa_capture_trigger(struct snd_pcm_substream *substream, int c
 		}
 	}
 
+	if (!err) {
+		if (start)
+			mod_timer(&madchip_runtime->timer, jiffies + 1);
+		else
+			del_timer(&madchip_runtime->timer);
+	}
+
 	return err;
 }
 
@@ -2039,6 +2074,10 @@ static snd_pcm_uframes_t _mdrv_alsa_capture_pointer(struct snd_pcm_substream *su
 	snd_pcm_uframes_t pcm_buffer_level = 0;
 	snd_pcm_uframes_t new_pointer = 0;
 	//MAD_PRINT(KERN_INFO "%s() is invoked\n", __FUNCTION__);
+
+	if (READ_ONCE(madchip_runtime->runtime_status) != E_START ||
+	    madchip_runtime->monitor.monitor_status == E_PAUSE)
+		return runtime->status->hw_ptr % runtime->buffer_size;
 
 	if (madchip_runtime->ops.get) {
 		madchip_runtime->ops.get(E_PCM_CAPTURE_GET_NEW_PCM_AVAIL_BYTES, &new_avail_bytes);
@@ -2073,6 +2112,7 @@ static int _mdrv_alsa_capture_copy(struct snd_pcm_substream *substream, int chan
 	unsigned int size = 0;
 	int substream_no = substream->number;
 	unsigned int retry_counter = 0;
+	int err = -EAGAIN;
 	static unsigned int warning_counter = 0;
 	//MAD_PRINT(KERN_INFO "%s() is invoked\n", __FUNCTION__);
 
@@ -2124,16 +2164,27 @@ static int _mdrv_alsa_capture_copy(struct snd_pcm_substream *substream, int chan
 	if (!madchip_runtime->ops.read)
 		return -ENODEV;
 
+	/* DMIC derives the write position from the read pointer and DMA
+	 * level. Don't sample between moving that pointer and committing it.
+	 */
+	snd_pcm_stream_lock_irq(substream);
+	if (madchip_runtime->monitor.monitor_status == E_PAUSE) {
+		snd_pcm_stream_unlock_irq(substream);
+		return -EAGAIN;
+	}
+	madchip_runtime->monitor.monitor_status = E_PAUSE;
+	snd_pcm_stream_unlock_irq(substream);
+
 	if (madchip_runtime->ops.get) {
 		if (madchip_runtime->ops.get(E_PCM_CAPTURE_GET_TOTAL_PCM_AVAIL_BYTES,
 					    &madchip_runtime->buffer[substream_no].avail_size))
-			return -EAGAIN;
+			goto out;
 	} else {
 		madchip_runtime->buffer[substream_no].avail_size = request_size;
 	}
 	if ((substream->f_flags & O_NONBLOCK) &&
 	    request_size > madchip_runtime->buffer[substream_no].avail_size)
-		return -EAGAIN;
+		goto out;
 
 	/* HAL reads may stop at the ring boundary. Collect the entire
 	 * transfer in the bounded scratch buffer before copying to userspace.
@@ -2142,8 +2193,7 @@ static int _mdrv_alsa_capture_copy(struct snd_pcm_substream *substream, int chan
 		size = madchip_runtime->ops.read(buffer_tmp + copied_size,
 					       request_size - copied_size);
 		if (!size) {
-			int err = 0;
-
+			err = 0;
 			if ((substream->f_flags & O_NONBLOCK) ||
 			    READ_ONCE(madchip_runtime->runtime_status) == E_STOP ||
 			    READ_ONCE(madchip_runtime->runtime_status) == E_SUSPEND ||
@@ -2154,29 +2204,36 @@ static int _mdrv_alsa_capture_copy(struct snd_pcm_substream *substream, int chan
 			if (err) {
 				if (copied_size) {
 					snd_pcm_stop_xrun(substream);
-					return -EPIPE;
+					err = -EPIPE;
 				}
-				return err;
+				goto out;
 			}
 			continue;
 		}
 		if (size > request_size - copied_size) {
 			snd_pcm_stop_xrun(substream);
-			return -EPIPE;
+			err = -EPIPE;
+			goto out;
 		}
 		retry_counter = 0;
 		copied_size += size;
 	}
+	err = 0;
 	if (copy_to_user(buf, buffer_tmp, request_size)) {
 		snd_pcm_stop_xrun(substream);
-		return -EFAULT;
+		err = -EFAULT;
 	}
-	return 0;
+out:
+	snd_pcm_stream_lock_irq(substream);
+	madchip_runtime->monitor.monitor_status = E_START;
+	snd_pcm_stream_unlock_irq(substream);
+	return err;
 }
 
 static int _mdrv_alsa_capture_suspend(struct MStar_Runtime_Struct *capture_runtime)
 {
 	struct MStar_Runtime_Struct *madchip_runtime = NULL;
+	struct snd_pcm_substream *s;
 	//MAD_PRINT(KERN_INFO "%s() is invoked\n", __FUNCTION__);
 
 	madchip_runtime = capture_runtime;
@@ -2184,17 +2241,23 @@ static int _mdrv_alsa_capture_suspend(struct MStar_Runtime_Struct *capture_runti
 	if (madchip_runtime == NULL)
 		return -EINVAL;
 
+	mutex_lock(&madchip_runtime->mutex_lock);
 	if (madchip_runtime->runtime_status == E_STOP) {
+		mutex_unlock(&madchip_runtime->mutex_lock);
 		return -EINVAL;
 	}
 
-	mutex_lock(&madchip_runtime->mutex_lock);
+	/* Vendor PM bypasses trigger. Block both rearm paths before draining. */
+	s = madchip_runtime->substreams[0].substream;
+	snd_pcm_stream_lock_irq(s);
+	WRITE_ONCE(madchip_runtime->runtime_status, E_SUSPEND);
+	snd_pcm_stream_unlock_irq(s);
+	del_timer_sync(&madchip_runtime->timer);
 
 	if (madchip_runtime->ops.stop) {
 		madchip_runtime->ops.stop();
 	}
 
-	madchip_runtime->runtime_status = E_SUSPEND;
 	madchip_runtime->device_status = MAD_FALSE;
 
 	if (madchip_runtime->ops.suspend) {
@@ -2217,17 +2280,21 @@ static int _mdrv_alsa_capture_resume(struct MStar_Runtime_Struct *capture_runtim
 	if (madchip_runtime == NULL)
 		return -EINVAL;
 
+	mutex_lock(&madchip_runtime->mutex_lock);
+	/* A copy-side retry may have waited behind a successful resume. */
+	if (madchip_runtime->runtime_status == E_START)
+		goto out;
 	if(madchip_runtime->ops.init) {
  		err = madchip_runtime->ops.init();
 		if (err)
-			return err;
+			goto out;
 	}
 
 	if (madchip_runtime->runtime_status == E_STOP) {
-		return -EINVAL;
+		err = -EINVAL;
+		goto out;
 	}
 
-	mutex_lock(&madchip_runtime->mutex_lock);
 	madchip_runtime->runtime_status = E_RESUME;
 
 	if (madchip_runtime->ops.get) {
@@ -2253,8 +2320,12 @@ static int _mdrv_alsa_capture_resume(struct MStar_Runtime_Struct *capture_runtim
 		}
 
 		err = _mdrv_alsa_start_engine(madchip_runtime, true);
+		if (!err)
+			_mdrv_alsa_capture_rearm(madchip_runtime);
 	}
 out:
+	if (err && madchip_runtime->substreams[0].substream)
+		snd_pcm_stop_xrun(madchip_runtime->substreams[0].substream);
 	mutex_unlock(&madchip_runtime->mutex_lock);
 
 	return err;

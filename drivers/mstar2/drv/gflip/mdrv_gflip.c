@@ -66,6 +66,7 @@
 // Include Files
 //=============================================================================
 #include <linux/kernel.h>
+#include <linux/list.h>
 #include <linux/jiffies.h>
 #include <linux/sched.h>
 #include <linux/delay.h>
@@ -191,9 +192,12 @@ enum gflip_payload_kind {
 };
 
 struct gflip_queue_payload {
+    struct list_head order;
     enum gflip_payload_kind kind;
     MS_BOOL tlb_enable;
+    MS_U8 gop, gwin;
     MS_U32 tlb_addr;
+    MS_U32 gop_mask;
 #ifdef GFLIP_MULTI_FLIP
     union {
         MS_GFLIP_MULTIINFO multi;
@@ -204,6 +208,16 @@ struct gflip_queue_payload {
 
 static struct gflip_queue_payload
     gflip_payload[MAX_GOP_SUPPORT][MAX_GOP_GWIN][MAX_FLIP_ADDR_FIFO];
+static LIST_HEAD(gflip_order);
+
+static void gflip_publish(struct gflip_queue_payload *payload, MS_U32 gop,
+                          MS_U32 gwin, MS_U32 mask)
+{
+    payload->gop = gop;
+    payload->gwin = gwin;
+    payload->gop_mask = mask;
+    list_add_tail(&payload->order, &gflip_order);
+}
 #endif
 static volatile MS_U32 _u32GFlipInfoReadPtr[MAX_GOP_SUPPORT][MAX_GOP_GWIN];
 static volatile MS_U32 _u32GFlipInfoWritePtr[MAX_GOP_SUPPORT][MAX_GOP_GWIN];
@@ -237,6 +251,9 @@ static MS_GFLIP_VEC_CONFIG s_stGflipVECConfig = {0, sizeof(MS_GFLIP_VEC_CONFIG),
 static MS_BOOL _bTimerInited = FALSE;
 #if (GFLIP_TIMER_TYPE == GFLIP_HR_TIMER)
 static struct hrtimer _stGflip_hrtimer;
+/* Under spinlock_gflip: a poll is owed, even if the callback is returning. */
+static bool gflip_poll_pending;
+static bool gflip_poll_paused;
 #else
 static struct timer_list _stGflip_timer;
 #endif
@@ -349,19 +366,8 @@ DEFINE_MUTEX(Semutex_Gflip_gop4);
 DEFINE_MUTEX(Semutex_Gflip_gop5);
 
 //=============================================================================
-// Local Function Prototypes
-//=============================================================================
-static void _MDrv_GFLIP_ResetFlipInfoPtr(MS_U32 u32GopIdx);
-//=============================================================================
 // Local Function
 //=============================================================================
-//-------------------------------------------------------------------------------------------------
-/// Reset Flip Info Reader/Writer ptr.
-/// @param  u32GopIdx    \b IN: the idx of ptr's owner(gop)
-/// @return void
-/// @attention
-/// <b>[OBAMA] <em></em></b>
-//-------------------------------------------------------------------------------------------------
 /* The producer holds its GOP mutex; the read pointer can advance in IRQ. */
 static MS_U32 gflip_pending_count(MS_U32 gop, MS_U32 gwin)
 {
@@ -384,23 +390,18 @@ static long gflip_wait_for_space(MS_U32 gop, MS_U32 gwin, MS_U32 limit)
                               msecs_to_jiffies(FLIP_WAITQ_ONESHOT_TIMEOUT));
 }
 
-void _MDrv_GFLIP_ResetFlipInfoPtr(MS_U32 u32GopIdx)
+#ifndef CONFIG_MSTAR_NEW_FLIP_FUNCTION_ENABLE
+static void _MDrv_GFLIP_ResetFlipInfoPtr(MS_U32 u32GopIdx)
 {
     MS_U16 u16Idx;
-#ifdef CONFIG_MSTAR_NEW_FLIP_FUNCTION_ENABLE
-    unsigned long flags;
 
-    spin_lock_irqsave(&spinlock_gflip, flags);
-#endif
     for(u16Idx=0; u16Idx<MAX_GOP_GWIN; u16Idx++)
     {
         _u32GFlipInfoReadPtr[u32GopIdx][u16Idx] = 0;
         _u32GFlipInfoWritePtr[u32GopIdx][u16Idx] = 0;
     }
-#ifdef CONFIG_MSTAR_NEW_FLIP_FUNCTION_ENABLE
-    spin_unlock_irqrestore(&spinlock_gflip, flags);
-#endif
 }
+#endif
 
 MS_BOOL _MDrv_GFLIP_Mutex_Lock(MS_U32 u32GopIdx, MS_BOOL bLock)
 {
@@ -507,12 +508,15 @@ static MS_U32 _MDrv_GFLIP_GetRegForm(MS_U8 u8GOP)
 MS_U32 MDrv_GFLIP_InitTimer(void)
 {
 #if (GFLIP_TIMER_TYPE == GFLIP_HR_TIMER)
-    //printk(KERN_ALERT"[%s,%d][pid:%d][name:%s]_bTimerInited=%d\n",__func__,__LINE__,current->pid,current->comm,_bTimerInited);
+    unsigned long flags;
+
+    spin_lock_irqsave(&spinlock_gflip, flags);
     if(_bTimerInited == FALSE)
     {
         hrtimer_init( &_stGflip_hrtimer, CLOCK_MONOTONIC, HRTIMER_MODE_REL );
         _bTimerInited = TRUE;
     }
+    spin_unlock_irqrestore(&spinlock_gflip, flags);
 #else
     init_timer( &_stGflip_timer);
 #endif
@@ -554,8 +558,9 @@ MS_BOOL MDrv_GFLIP_Init(MS_U32 u32GopIdx)
         !_MDrv_GFLIP_Mutex_Lock(u32GopIdx, TRUE))
         return FALSE;
 
-    //reset flip Info:
+#ifndef CONFIG_MSTAR_NEW_FLIP_FUNCTION_ENABLE
     _MDrv_GFLIP_ResetFlipInfoPtr(u32GopIdx);
+#endif
     //enable interrupt:
     MHal_GFLIP_IntEnable(u32GopIdx,TRUE);
     _MDrv_GFLIP_Mutex_Lock(u32GopIdx, FALSE);
@@ -572,8 +577,11 @@ MS_BOOL MDrv_GFLIP_Init(MS_U32 u32GopIdx)
 //-------------------------------------------------------------------------------------------------
 MS_BOOL MDrv_GFLIP_DeInit(MS_U32 u32GopIdx)
 {
-    //disable interrupt:
-    _MDrv_GFLIP_Mutex_Lock(u32GopIdx,TRUE);
+    if (u32GopIdx >= MAX_GOP_SUPPORT ||
+        !_MDrv_GFLIP_Mutex_Lock(u32GopIdx, TRUE))
+        return FALSE;
+
+    /* INIT references control interrupts, not ownership of timer submissions. */
     MHal_GFLIP_IntEnable(u32GopIdx,FALSE);
     _MDrv_GFLIP_Mutex_Lock(u32GopIdx,FALSE);
 
@@ -994,89 +1002,102 @@ MS_BOOL MDrv_GFLIP_SetFlipToGop(MS_U32 u32GopIdx, MS_U32 u32GwinIdx, MS_PHY64 u3
     return bRet;
 }
 
-static MS_BOOL _MDrv_GFLIP_FlipBufWithTimer(MS_BOOL* pbContiTimer, MS_BOOL *pbWakeupQue, MS_U32* pu32GOPIdx)
+static bool gflip_gops_idle(MS_U32 mask)
 {
-    MS_U32 u32GopIdx = 0, u32GwinIdx = 0;
-    MS_BOOL bWakeUpQue = FALSE, bContinueTimer = FALSE;
-#ifdef GFLIP_GOP_TLB
-    MS_PHY64 u32TLBMainAddr=0;
-    MS_PHY64 u32TLBSubAddr=0;
-    MS_PHY64 u32MainAddress=0;
-    MS_PHY64 u32SubAddress=0;
-#endif
+    unsigned int gop;
 
-    *pu32GOPIdx = 0;
-    *pbContiTimer = FALSE;
-    *pbWakeupQue = FALSE;
-    for(u32GopIdx=0; u32GopIdx<MAX_GOP_SUPPORT; u32GopIdx++)
-    {
-        for(u32GwinIdx=0; u32GwinIdx<MAX_GOP_GWIN; u32GwinIdx++)
-        {
-            //step 1:check if any flip request in queue with this gwin
-            if(_u32GFlipInfoReadPtr[u32GopIdx][u32GwinIdx] == _u32GFlipInfoWritePtr[u32GopIdx][u32GwinIdx]) //no any flip request in queue
-            {
-                continue;
-            }
-
-            bContinueTimer= TRUE;//There is new flip to check
-            //Step 2: check if old request is done, if true:set ReadPtr to next, this entry consumed!
-            if(_GFlipInfo[u32GopIdx][u32GwinIdx][_u32GFlipInfoReadPtr[u32GopIdx][u32GwinIdx]].bKickOff == TRUE) //kicked off, check hw ack
-            {
-                if(MHal_GFLIP_IsGOPACK(u32GopIdx))
-                {
-                    //flip is done
-                    bWakeUpQue = TRUE;
-                    _GFlipInfo[u32GopIdx][u32GwinIdx][_u32GFlipInfoReadPtr[u32GopIdx][u32GwinIdx]].bKickOff = FALSE;
-                    _u32GFlipInfoReadPtr[u32GopIdx][u32GwinIdx] = (_u32GFlipInfoReadPtr[u32GopIdx][u32GwinIdx]+1)%MAX_FLIP_ADDR_FIFO;
-                }
-            }
-            else //no kick off, try kick off
-            {
-                struct gflip_queue_payload *payload =
-                    &gflip_payload[u32GopIdx][u32GwinIdx]
-                                  [_u32GFlipInfoReadPtr[u32GopIdx][u32GwinIdx]];
-                //step 3: if get queue, check if TAG back.
-                if(MHal_GFLIP_IsTagIDBack(_GFlipInfo[u32GopIdx][u32GwinIdx][_u32GFlipInfoReadPtr[u32GopIdx][u32GwinIdx]].u32TagId) == FALSE)
-                {
-                    continue;
-                }
+    /* Even an explicit software queue clear cannot revoke a hardware fire. */
+    for (gop = 0; gop < MAX_GOP_SUPPORT; gop++)
+        if ((mask & BIT(gop)) && !MHal_GFLIP_IsGOPACK(gop))
+            return false;
+    return true;
+}
 
 #ifdef GFLIP_MULTI_FLIP
-                if (payload->kind == GFLIP_PAYLOAD_MULTI)
-                    MHal_GFLIP_SetMultiFlipToGop(&payload->batch.multi, FALSE);
-                else if (payload->kind == GFLIP_PAYLOAD_TLB_MULTI)
-                    MHal_GFLIP_SetTLBMultiFlipToGop(&payload->batch.tlb_multi, FALSE);
-                else
-#endif
-                {
-#ifdef GFLIP_GOP_TLB
-                if(payload->tlb_enable == TRUE)
-                {
-                    u32TLBMainAddr=payload->tlb_addr+(_GFlipInfo[u32GopIdx][u32GwinIdx][_u32GFlipInfoReadPtr[u32GopIdx][u32GwinIdx]].u32MainAddr/GOP_TLB_PAGE_SIZE)*TLB_PER_ENTRY_SIZE;
-                    u32TLBSubAddr=payload->tlb_addr+(_GFlipInfo[u32GopIdx][u32GwinIdx][_u32GFlipInfoReadPtr[u32GopIdx][u32GwinIdx]].u32SubAddr/GOP_TLB_PAGE_SIZE)*TLB_PER_ENTRY_SIZE;
-                    u32TLBMainAddr /= ADDRESSING_8BYTE_UNIT;
-                    u32TLBSubAddr /= ADDRESSING_8BYTE_UNIT;
-                    u32MainAddress=_GFlipInfo[u32GopIdx][u32GwinIdx][_u32GFlipInfoReadPtr[u32GopIdx][u32GwinIdx]].u32MainAddr % (GOP_TLB_PAGE_SIZE*PER_MIU_TLB_ENTRY_COUNT);
-                    u32SubAddress=_GFlipInfo[u32GopIdx][u32GwinIdx][_u32GFlipInfoReadPtr[u32GopIdx][u32GwinIdx]].u32SubAddr % (GOP_TLB_PAGE_SIZE*PER_MIU_TLB_ENTRY_COUNT);
-                    MHal_GFLIP_SetTLBFlipToGop(u32GopIdx,u32GwinIdx,u32TLBMainAddr,u32TLBSubAddr,TRUE);
-                    MHal_GFLIP_SetFlipToGop(u32GopIdx, u32GwinIdx, _GFlipInfo[u32GopIdx][u32GwinIdx][_u32GFlipInfoReadPtr[u32GopIdx][u32GwinIdx]].u32MainAddr,
-                                            _GFlipInfo[u32GopIdx][u32GwinIdx][_u32GFlipInfoReadPtr[u32GopIdx][u32GwinIdx]].u32SubAddr, FALSE);
+static bool gflip_members_ready(const struct gflip_queue_payload *payload)
+{
+    unsigned int i;
 
-                }
-                else
+    /* Member zero's tag is in the owner ring. */
+    if (payload->kind == GFLIP_PAYLOAD_MULTI) {
+        const MS_GFLIP_MULTIINFO *batch = &payload->batch.multi;
+
+        for (i = 1; i < batch->u8GopInfoCnt; i++)
+            if (!MHal_GFLIP_IsTagIDBack(batch->astGopInfo[i].u32TagId))
+                return false;
+    } else if (payload->kind == GFLIP_PAYLOAD_TLB_MULTI) {
+        const MS_TLB_GFLIP_MULTIINFO *batch = &payload->batch.tlb_multi;
+
+        for (i = 1; i < batch->u8GopInfoCnt; i++)
+            if (!MHal_GFLIP_IsTagIDBack(batch->astTLBGopInfo[i].u32TagId))
+                return false;
+    }
+    return true;
+}
 #endif
-                {
-                    MHal_GFLIP_SetFlipToGop(u32GopIdx, u32GwinIdx, _GFlipInfo[u32GopIdx][u32GwinIdx][_u32GFlipInfoReadPtr[u32GopIdx][u32GwinIdx]].u32MainAddr,
-                                            _GFlipInfo[u32GopIdx][u32GwinIdx][_u32GFlipInfoReadPtr[u32GopIdx][u32GwinIdx]].u32SubAddr, FALSE);
-                }
-                }
-                _GFlipInfo[u32GopIdx][u32GwinIdx][_u32GFlipInfoReadPtr[u32GopIdx][u32GwinIdx]].bKickOff = TRUE;
-                _GFlipInfo[u32GopIdx][u32GwinIdx][_u32GFlipInfoReadPtr[u32GopIdx][u32GwinIdx]].u32KickOffStartTime = jiffies_to_msecs(jiffies);
-            }
+
+static MS_BOOL _MDrv_GFLIP_FlipBufWithTimer(MS_BOOL* pbContiTimer, MS_BOOL *pbWakeupQue, MS_U32* pu32GOPIdx)
+{
+    struct gflip_queue_payload *payload, *next;
+    MS_U32 claimed = 0;
+    MS_BOOL bWakeUpQue = FALSE, bContinueTimer = FALSE;
+
+    /*
+     * ACK is per GOP. Reserve every older submission's full set for this
+     * poll, including batches still behind a blocked window head. Disjoint
+     * GOPs can progress; the first eligible entry is its owner's ring head.
+     */
+    list_for_each_entry_safe(payload, next, &gflip_order, order) {
+        MS_U32 gop = payload->gop, gwin = payload->gwin;
+        MS_U32 read;
+        volatile GFLIP_INFO *info;
+        MS_U32 overlap = claimed & payload->gop_mask;
+
+        bContinueTimer = TRUE;
+        claimed |= payload->gop_mask;
+        if (overlap || !gflip_gops_idle(payload->gop_mask))
+            continue;
+
+        read = _u32GFlipInfoReadPtr[gop][gwin];
+        info = &_GFlipInfo[gop][gwin][read];
+        if (info->bKickOff) {
+            list_del(&payload->order);
+            info->bKickOff = FALSE;
+            _u32GFlipInfoReadPtr[gop][gwin] = (read + 1) % MAX_FLIP_ADDR_FIFO;
+            bWakeUpQue = TRUE;
+            continue;
         }
+
+        if (!MHal_GFLIP_IsTagIDBack(info->u32TagId))
+            continue;
+#ifdef GFLIP_MULTI_FLIP
+        if (!gflip_members_ready(payload))
+            continue;
+        if (payload->kind == GFLIP_PAYLOAD_MULTI)
+            MHal_GFLIP_SetMultiFlipToGop(&payload->batch.multi, FALSE);
+        else if (payload->kind == GFLIP_PAYLOAD_TLB_MULTI)
+            MHal_GFLIP_SetTLBMultiFlipToGop(&payload->batch.tlb_multi, FALSE);
+        else
+#endif
+        {
+#ifdef GFLIP_GOP_TLB
+            if (payload->tlb_enable == TRUE) {
+                MS_PHY64 main = payload->tlb_addr +
+                    (info->u32MainAddr / GOP_TLB_PAGE_SIZE) * TLB_PER_ENTRY_SIZE;
+                MS_PHY64 sub = payload->tlb_addr +
+                    (info->u32SubAddr / GOP_TLB_PAGE_SIZE) * TLB_PER_ENTRY_SIZE;
+
+                MHal_GFLIP_SetTLBFlipToGop(gop, gwin, main / ADDRESSING_8BYTE_UNIT,
+                                           sub / ADDRESSING_8BYTE_UNIT, TRUE);
+            }
+#endif
+            MHal_GFLIP_SetFlipToGop(gop, gwin, info->u32MainAddr, info->u32SubAddr, FALSE);
+        }
+        info->bKickOff = TRUE;
+        info->u32KickOffStartTime = jiffies_to_msecs(jiffies);
     }
 
-    *pu32GOPIdx = u32GopIdx;
+    *pu32GOPIdx = MAX_GOP_SUPPORT;
     *pbContiTimer = bContinueTimer;
     *pbWakeupQue = bWakeUpQue;
 
@@ -1084,6 +1105,27 @@ static MS_BOOL _MDrv_GFLIP_FlipBufWithTimer(MS_BOOL* pbContiTimer, MS_BOOL *pbWa
 }
 
 #if (GFLIP_TIMER_TYPE == GFLIP_HR_TIMER)
+static void gflip_start_poll(void)
+{
+    hrtimer_start(&_stGflip_hrtimer,
+                  ns_to_ktime(MS_TO_NS(GFLIP_TIMER_CHECK_TIME)), HRTIMER_MODE_REL);
+}
+
+static void gflip_queue_poll(enum hrtimer_restart (*callback)(struct hrtimer *))
+{
+    MS_BOOL cont, wake;
+    MS_U32 gop;
+
+    if (gflip_poll_pending)
+        return;
+    gflip_poll_pending = true;
+    _stGflip_hrtimer.function = callback;
+    if (gflip_poll_paused)
+        return;
+    _MDrv_GFLIP_FlipBufWithTimer(&cont, &wake, &gop);
+    gflip_start_poll();
+}
+
 static enum hrtimer_restart MDrv_GFLIP_Timer_Callback( struct hrtimer *timer )
 #else
 static void MDrv_GFLIP_Timer_Callback(unsigned long value)
@@ -1120,6 +1162,7 @@ static void MDrv_GFLIP_Timer_Callback(unsigned long value)
     }
 
 #else
+    gflip_poll_pending = bContinueTimer;
     spin_unlock_irqrestore(&spinlock_gflip, flags);
 #endif
 
@@ -1214,6 +1257,7 @@ static void MDrv_GFLIP_MultiGOP_Timer_Callback(unsigned long value)
         mod_timer(&_stGflip_timer, _stGflip_timer.expires);
     }
 #else
+    gflip_poll_pending = bContinueTimer;
     spin_unlock_irqrestore(&spinlock_gflip, flags);
 #endif
 
@@ -1300,10 +1344,6 @@ static MS_BOOL gflip_set_flip_info(MS_U32 u32GopIdx, MS_U32 u32GwinIdx,
         *u32Result = FALSE;
         return bRet;
     }
-#if (GFLIP_TIMER_TYPE == GFLIP_HR_TIMER)
-    unsigned long flags;
-#endif
-
     if(TRUE == _bGFlipInVsyncLimitation[u32GopIdx])
     { //in handling vsync limitation status, just print the error and return true to avoid block app:
         printk("\n@@@@Error!!!! [%s][%d]no Signal for GOP Clock Source and GFlip Vsync Interrupt disabled!!!\n",__FUNCTION__,__LINE__);
@@ -1335,6 +1375,7 @@ static MS_BOOL gflip_set_flip_info(MS_U32 u32GopIdx, MS_U32 u32GwinIdx,
             payload->kind = GFLIP_PAYLOAD_SINGLE;
             payload->tlb_enable = FALSE;
             payload->tlb_addr = 0;
+            gflip_publish(payload, u32GopIdx, u32GwinIdx, BIT(u32GopIdx));
         }
         _GFlipInfo[u32GopIdx][u32GwinIdx][_u32GFlipInfoWritePtr[u32GopIdx][u32GwinIdx]].pdata = NULL;
 #endif
@@ -1348,31 +1389,11 @@ static MS_BOOL gflip_set_flip_info(MS_U32 u32GopIdx, MS_U32 u32GwinIdx,
         _bEnableGOPTLB[u32GopIdx] =  FALSE;
         _u32GOPTLBaddress[u32GopIdx] =  NULL;
 #ifdef CONFIG_MSTAR_NEW_FLIP_FUNCTION_ENABLE
-        spin_unlock_irqrestore(&spinlock_gflip, queue_flags);
-#endif
-#if ( defined (CONFIG_MSTAR_NEW_FLIP_FUNCTION_ENABLE))
 #if (GFLIP_TIMER_TYPE == GFLIP_HR_TIMER)
-        spin_lock_irqsave(&spinlock_gflip, flags);
-	    if(FALSE == hrtimer_active(&_stGflip_hrtimer)) //no call back timer, then add one
-        {
-            MS_BOOL bConTimer = FALSE, bWakeQue = FALSE;
-            MS_U32 u32Gopid = 0;
-            //printk(KERN_ALERT"[%s,%d][pid:%d][name:%s]_bTimerInited=%d\n",__func__,__LINE__,current->pid,current->comm,_bTimerInited);
-            _stGflip_hrtimer.function = MDrv_GFLIP_Timer_Callback;
-
-            _MDrv_GFLIP_FlipBufWithTimer(&bConTimer, &bWakeQue, &u32Gopid);
-
-            hrtimer_start( &_stGflip_hrtimer, ns_to_ktime(MS_TO_NS(GFLIP_TIMER_CHECK_TIME)), HRTIMER_MODE_REL );
-        }
-        else
-        {
-            if(_stGflip_hrtimer.function == NULL)
-            {
-                printk(KERN_ALERT"[%s,%d][pid:%d][name:%s]_stGflip_hrtimer.function is NULL\n",__func__,__LINE__,current->pid,current->comm);
-            }
-        }
-        spin_unlock_irqrestore(&spinlock_gflip, flags);
-#else
+        gflip_queue_poll(MDrv_GFLIP_Timer_Callback);
+#endif
+        spin_unlock_irqrestore(&spinlock_gflip, queue_flags);
+#if (GFLIP_TIMER_TYPE == GFLIP_HZ_TIMER)
         mb();
         if(FALSE == timer_pending(&_stGflip_timer)) //no call back timer, then add one
         {
@@ -1418,25 +1439,7 @@ static MS_BOOL gflip_set_flip_info(MS_U32 u32GopIdx, MS_U32 u32GwinIdx,
                 bRet = TRUE;
                 goto _Release_Mutex;
             }
-            if (0 == gflip_wait_for_space(u32GopIdx, u32GwinIdx, *u32QEntry))
-            {
-#if ( defined (CONFIG_MSTAR_NEW_FLIP_FUNCTION_ENABLE))
-#if (GFLIP_TIMER_TYPE == GFLIP_HR_TIMER)
-                spin_lock_irqsave(&spinlock_gflip, flags);
-                if(FALSE == hrtimer_active(&_stGflip_hrtimer))
-                {
-                    printk("[%s][%d]timer off now, start hr timer again \n",__FUNCTION__,__LINE__);
-                    MS_BOOL bConTimer = FALSE, bWakeQue = FALSE;
-                    MS_U32 u32Gopid = 0;
-                    _stGflip_hrtimer.function = MDrv_GFLIP_Timer_Callback;
-                    _MDrv_GFLIP_FlipBufWithTimer(&bConTimer, &bWakeQue, &u32Gopid);
-                    hrtimer_start( &_stGflip_hrtimer, ns_to_ktime(MS_TO_NS(GFLIP_TIMER_CHECK_TIME)), HRTIMER_MODE_REL );
-                }
-                spin_unlock_irqrestore(&spinlock_gflip, flags);
-#endif
-#endif
-            }
-
+            gflip_wait_for_space(u32GopIdx, u32GwinIdx, *u32QEntry);
         }
 
         //since do not do the sync. with mutex/spinlock, the return of avaiable queue number maybe not accurate.
@@ -1526,10 +1529,6 @@ MS_BOOL MDrv_GFLIP_SetTLBFlipInfo(MS_U32 u32GopIdx, MS_U32 u32GwinIdx, MS_PHY64 
     MS_U32 u32QCnt = 0;
     MS_U64 cur_jiffies;
     MS_BOOL bRet = TRUE;
-#if ( defined (CONFIG_MSTAR_NEW_FLIP_FUNCTION_ENABLE)) && (GFLIP_TIMER_TYPE == GFLIP_HR_TIMER)
-    unsigned long flags;
-    enum hrtimer_restart (*timer_cb)(struct hrtimer *);
-#endif
    static MS_U64 cur_Multi_timer_callback_times = 0x0;
 
     cur_Multi_timer_callback_times = g_Multi_timer_callback_times;
@@ -1570,6 +1569,7 @@ MS_BOOL MDrv_GFLIP_SetTLBFlipInfo(MS_U32 u32GopIdx, MS_U32 u32GwinIdx, MS_PHY64 
             payload->kind = GFLIP_PAYLOAD_SINGLE;
             payload->tlb_enable = bTLBenable;
             payload->tlb_addr = u32TLBAddr;
+            gflip_publish(payload, u32GopIdx, u32GwinIdx, BIT(u32GopIdx));
         }
         _GFlipInfo[u32GopIdx][u32GwinIdx][_u32GFlipInfoWritePtr[u32GopIdx][u32GwinIdx]].pdata = NULL;
 #endif
@@ -1577,34 +1577,15 @@ MS_BOOL MDrv_GFLIP_SetTLBFlipInfo(MS_U32 u32GopIdx, MS_U32 u32GwinIdx, MS_PHY64 
         _bEnableGOPTLB[u32GopIdx] =  bTLBenable;
         _u32GOPTLBaddress[u32GopIdx] =  u32TLBAddr;
 #ifdef CONFIG_MSTAR_NEW_FLIP_FUNCTION_ENABLE
-        spin_unlock_irqrestore(&spinlock_gflip, queue_flags);
-#endif
-#if ( defined (CONFIG_MSTAR_NEW_FLIP_FUNCTION_ENABLE))
 #if (GFLIP_TIMER_TYPE == GFLIP_HR_TIMER)
-        //enum hrtimer_restart (*timer_cb)(struct hrtimer *);
-
-#if ( defined (GFLIP_MULTI_FLIP))
-        timer_cb = MDrv_GFLIP_MultiGOP_Timer_Callback;
+#ifdef GFLIP_MULTI_FLIP
+        gflip_queue_poll(MDrv_GFLIP_MultiGOP_Timer_Callback);
 #else
-        timer_cb = MDrv_GFLIP_Timer_Callback;
+        gflip_queue_poll(MDrv_GFLIP_Timer_Callback);
 #endif
-        spin_lock_irqsave(&spinlock_gflip, flags);
-        if(FALSE == hrtimer_active(&_stGflip_hrtimer)) //no call back timer, then add one
-        {
-            MS_BOOL bConTimer = FALSE, bWakeQue = FALSE;
-            MS_U32 u32Gopid = 0;
-
-            //printk(KERN_ALERT"[%s,%d][pid:%d][name:%s]_bTimerInited=%d\n",__func__,__LINE__,current->pid,current->comm,_bTimerInited);
-            _stGflip_hrtimer.function = timer_cb;
-#if ( defined (GFLIP_MULTI_FLIP))
-            _MDrv_GFLIP_MultiFlipBufWithTimer(&bConTimer, &bWakeQue, &u32Gopid);
-#else
-            _MDrv_GFLIP_FlipBufWithTimer(&bConTimer, &bWakeQue, &u32Gopid);
 #endif
-            hrtimer_start( &_stGflip_hrtimer, ns_to_ktime(MS_TO_NS(GFLIP_TIMER_CHECK_TIME)), HRTIMER_MODE_REL );
-        }
-        spin_unlock_irqrestore(&spinlock_gflip, flags);
-#else
+        spin_unlock_irqrestore(&spinlock_gflip, queue_flags);
+#if (GFLIP_TIMER_TYPE == GFLIP_HZ_TIMER)
         mb();
         if(FALSE == timer_pending(&_stGflip_timer)) //no call back timer, then add one
         {
@@ -1637,29 +1618,7 @@ MS_BOOL MDrv_GFLIP_SetTLBFlipInfo(MS_U32 u32GopIdx, MS_U32 u32GwinIdx, MS_PHY64 
                 goto _Release_Mutex;
             }
 
-            if (0 == gflip_wait_for_space(u32GopIdx, u32GwinIdx, *u32QEntry))
-            {
-#if ( defined (CONFIG_MSTAR_NEW_FLIP_FUNCTION_ENABLE))
-#if (GFLIP_TIMER_TYPE == GFLIP_HR_TIMER)
-                spin_lock_irqsave(&spinlock_gflip, flags);
-                if(FALSE == hrtimer_active(&_stGflip_hrtimer)) //no call back timer, then add one
-                {
-                    printk("[%s][%d]timer off now, start hr timer again \n",__FUNCTION__,__LINE__);
-                    MS_BOOL bConTimer = FALSE, bWakeQue = FALSE;
-                    MS_U32 u32Gopid = 0;
-#if ( defined (GFLIP_MULTI_FLIP))
-                    timer_cb = MDrv_GFLIP_MultiGOP_Timer_Callback;
-                    _MDrv_GFLIP_MultiFlipBufWithTimer(&bConTimer, &bWakeQue, &u32Gopid);
-#else
-                    timer_cb = MDrv_GFLIP_Timer_Callback;
-                    _MDrv_GFLIP_FlipBufWithTimer(&bConTimer, &bWakeQue, &u32Gopid);
-#endif
-                    hrtimer_start( &_stGflip_hrtimer, ns_to_ktime(MS_TO_NS(GFLIP_TIMER_CHECK_TIME)), HRTIMER_MODE_REL );
-                }
-                spin_unlock_irqrestore(&spinlock_gflip, flags);
-#endif
-#endif
-            }
+            gflip_wait_for_space(u32GopIdx, u32GwinIdx, *u32QEntry);
         }
 
         //since do not do the sync. with mutex/spinlock, the return of avaiable queue number maybe not accurate.
@@ -1694,17 +1653,22 @@ MS_BOOL _MDrv_GFLIP_SetMultiFlipInfo(MS_GFLIP_MULTIINFO* pMultiFlipInfo)
 
 #ifdef CONFIG_MSTAR_NEW_FLIP_FUNCTION_ENABLE
     unsigned int i;
+    MS_U32 mask = 0;
 
-    if (!pMultiFlipInfo || !pMultiFlipInfo->u8GopInfoCnt ||
-        pMultiFlipInfo->u8GopInfoCnt > MULTIINFO_NUM)
+    if (!pMultiFlipInfo)
         return FALSE;
+    pMultiFlipInfo->astGopInfo[0].u32Result = FALSE;
+    if (!pMultiFlipInfo->u8GopInfoCnt ||
+        pMultiFlipInfo->u8GopInfoCnt > MULTIINFO_NUM)
+        goto invalid;
     for (i = 0; i < pMultiFlipInfo->u8GopInfoCnt; i++) {
         MS_U32 gop = pMultiFlipInfo->astGopInfo[i].u32GopIdx;
         MS_U32 gwin = pMultiFlipInfo->astGopInfo[i].u32GwinIdx;
 
         if (gop >= MAX_GOP_SUPPORT || gwin >= MAX_GOP_GWIN ||
             MHal_GFLIP_GetValidGWinIDPerGOPIdx(gop, gwin) != gwin)
-            return FALSE;
+            goto invalid;
+        mask |= BIT(gop);
     }
 #endif
     u32GopIdx = pMultiFlipInfo->astGopInfo[0].u32GopIdx;
@@ -1714,9 +1678,6 @@ MS_BOOL _MDrv_GFLIP_SetMultiFlipInfo(MS_GFLIP_MULTIINFO* pMultiFlipInfo)
     u32Result = &(pMultiFlipInfo->astGopInfo[0].u32Result);
     u32MainAddr = pMultiFlipInfo->astGopInfo[0].u32MainAddr;
     u32SubAddr = pMultiFlipInfo->astGopInfo[0].u32SubAddr;
-#if (GFLIP_TIMER_TYPE == GFLIP_HR_TIMER)
-    unsigned long flags;
-#endif
     static MS_U64 cur_Multi_timer_callback_times = 0x0;
 
     cur_Multi_timer_callback_times = g_Multi_timer_callback_times;
@@ -1762,6 +1723,7 @@ MS_BOOL _MDrv_GFLIP_SetMultiFlipInfo(MS_GFLIP_MULTIINFO* pMultiFlipInfo)
             payload->tlb_enable = FALSE;
             payload->tlb_addr = 0;
             payload->batch.multi = *pMultiFlipInfo;
+            gflip_publish(payload, u32GopIdx, u32GwinIdx, mask);
         }
         _GFlipInfo[u32GopIdx][u32GwinIdx][_u32GFlipInfoWritePtr[u32GopIdx][u32GwinIdx]].pdata = NULL;
 #endif
@@ -1769,31 +1731,11 @@ MS_BOOL _MDrv_GFLIP_SetMultiFlipInfo(MS_GFLIP_MULTIINFO* pMultiFlipInfo)
         _bEnableGOPTLB[u32GopIdx] =  FALSE;
         _u32GOPTLBaddress[u32GopIdx] =  0;
 #ifdef CONFIG_MSTAR_NEW_FLIP_FUNCTION_ENABLE
-        spin_unlock_irqrestore(&spinlock_gflip, queue_flags);
-#endif
-#if ( defined (CONFIG_MSTAR_NEW_FLIP_FUNCTION_ENABLE))
 #if (GFLIP_TIMER_TYPE == GFLIP_HR_TIMER)
-        spin_lock_irqsave(&spinlock_gflip, flags);
-        if(FALSE == hrtimer_active(&_stGflip_hrtimer)) //no call back timer, then add one
-        {
-            MS_BOOL bConTimer = FALSE, bWakeQue = FALSE;
-            MS_U32 u32Gopid = 0;
-
-            _stGflip_hrtimer.function = MDrv_GFLIP_MultiGOP_Timer_Callback;
-
-            _MDrv_GFLIP_MultiFlipBufWithTimer(&bConTimer, &bWakeQue, &u32Gopid);
-
-            hrtimer_start( &_stGflip_hrtimer, ns_to_ktime(MS_TO_NS(GFLIP_TIMER_CHECK_TIME)), HRTIMER_MODE_REL );
-        }
-        else
-        {
-            if(_stGflip_hrtimer.function == NULL)
-            {
-                printk(KERN_ALERT"[%s,%d][pid:%d][name:%s]_stGflip_hrtimer.function is NULL\n",__func__,__LINE__,current->pid,current->comm);
-            }
-        }
-        spin_unlock_irqrestore(&spinlock_gflip, flags);
-#else
+        gflip_queue_poll(MDrv_GFLIP_MultiGOP_Timer_Callback);
+#endif
+        spin_unlock_irqrestore(&spinlock_gflip, queue_flags);
+#if (GFLIP_TIMER_TYPE == GFLIP_HZ_TIMER)
         mb();
         if(FALSE == timer_pending(&_stGflip_timer)) //no call back timer, then add one
         {
@@ -1839,24 +1781,7 @@ MS_BOOL _MDrv_GFLIP_SetMultiFlipInfo(MS_GFLIP_MULTIINFO* pMultiFlipInfo)
                 bRet = TRUE;
                 goto _Release_Mutex;
             }
-            if(0 == gflip_wait_for_space(u32GopIdx, u32GwinIdx, *u32QEntry))
-            {
-#if ( defined (CONFIG_MSTAR_NEW_FLIP_FUNCTION_ENABLE))
-#if (GFLIP_TIMER_TYPE == GFLIP_HR_TIMER)
-                spin_lock_irqsave(&spinlock_gflip, flags);
-                 if(FALSE == hrtimer_active(&_stGflip_hrtimer))
-                 {
-                    printk("[%s][%d]timer off now, start hr timer again \n",__FUNCTION__,__LINE__);
-                    MS_BOOL bConTimer = FALSE, bWakeQue = FALSE;
-                    MS_U32 u32Gopid = 0;
-                    _stGflip_hrtimer.function = MDrv_GFLIP_MultiGOP_Timer_Callback;
-                    _MDrv_GFLIP_MultiFlipBufWithTimer(&bConTimer, &bWakeQue, &u32Gopid);
-                    hrtimer_start( &_stGflip_hrtimer, ns_to_ktime(MS_TO_NS(GFLIP_TIMER_CHECK_TIME)), HRTIMER_MODE_REL );
-                 }
-                spin_unlock_irqrestore(&spinlock_gflip, flags);
-#endif
-#endif
-            }
+            gflip_wait_for_space(u32GopIdx, u32GwinIdx, *u32QEntry);
         }
 
         //since do not do the sync. with mutex/spinlock, the return of avaiable queue number maybe not accurate.
@@ -1873,6 +1798,11 @@ MS_BOOL _MDrv_GFLIP_SetMultiFlipInfo(MS_GFLIP_MULTIINFO* pMultiFlipInfo)
 _Release_Mutex:
     _MDrv_GFLIP_Mutex_Lock(u32GopIdx,FALSE);
     return bRet;
+#ifdef CONFIG_MSTAR_NEW_FLIP_FUNCTION_ENABLE
+invalid:
+    pMultiFlipInfo->astGopInfo[0].u32QEntry = 0;
+    return FALSE;
+#endif
 }
 
 MS_BOOL _MDrv_GFLIP_SetTLBMultiFlipInfo(MS_TLB_GFLIP_MULTIINFO* pTLBMultiFlipInfo)
@@ -1889,24 +1819,26 @@ MS_BOOL _MDrv_GFLIP_SetTLBMultiFlipInfo(MS_TLB_GFLIP_MULTIINFO* pTLBMultiFlipInf
     MS_PHY64 u32MainAddr = 0,u32SubAddr = 0;
     MS_BOOL bTLBenable = FALSE;
     MS_PHY64 u32TLBAddr = 0;
-#if (GFLIP_TIMER_TYPE == GFLIP_HR_TIMER)
-    unsigned long flags;
-#endif
     static MS_U64 cur_Multi_timer_callback_times = 0x0;
 
 #ifdef CONFIG_MSTAR_NEW_FLIP_FUNCTION_ENABLE
     unsigned int i;
+    MS_U32 mask = 0;
 
-    if (!pTLBMultiFlipInfo || !pTLBMultiFlipInfo->u8GopInfoCnt ||
-        pTLBMultiFlipInfo->u8GopInfoCnt > MULTIINFO_NUM)
+    if (!pTLBMultiFlipInfo)
         return FALSE;
+    pTLBMultiFlipInfo->astTLBGopInfo[0].u32Result = FALSE;
+    if (!pTLBMultiFlipInfo->u8GopInfoCnt ||
+        pTLBMultiFlipInfo->u8GopInfoCnt > MULTIINFO_NUM)
+        goto invalid;
     for (i = 0; i < pTLBMultiFlipInfo->u8GopInfoCnt; i++) {
         MS_U32 gop = pTLBMultiFlipInfo->astTLBGopInfo[i].u32GopIdx;
         MS_U32 gwin = pTLBMultiFlipInfo->astTLBGopInfo[i].u32GwinIdx;
 
         if (gop >= MAX_GOP_SUPPORT || gwin >= MAX_GOP_GWIN ||
             MHal_GFLIP_GetValidGWinIDPerGOPIdx(gop, gwin) != gwin)
-            return FALSE;
+            goto invalid;
+        mask |= BIT(gop);
     }
 #endif
     u32GopIdx = pTLBMultiFlipInfo->astTLBGopInfo[0].u32GopIdx;
@@ -1962,6 +1894,7 @@ MS_BOOL _MDrv_GFLIP_SetTLBMultiFlipInfo(MS_TLB_GFLIP_MULTIINFO* pTLBMultiFlipInf
             payload->tlb_enable = bTLBenable;
             payload->tlb_addr = u32TLBAddr;
             payload->batch.tlb_multi = *pTLBMultiFlipInfo;
+            gflip_publish(payload, u32GopIdx, u32GwinIdx, mask);
         }
         _GFlipInfo[u32GopIdx][u32GwinIdx][_u32GFlipInfoWritePtr[u32GopIdx][u32GwinIdx]].pdata = NULL;
 #endif
@@ -1969,22 +1902,11 @@ MS_BOOL _MDrv_GFLIP_SetTLBMultiFlipInfo(MS_TLB_GFLIP_MULTIINFO* pTLBMultiFlipInf
         _bEnableGOPTLB[u32GopIdx] =  bTLBenable;
         _u32GOPTLBaddress[u32GopIdx] =  u32TLBAddr;
 #ifdef CONFIG_MSTAR_NEW_FLIP_FUNCTION_ENABLE
-        spin_unlock_irqrestore(&spinlock_gflip, queue_flags);
-#endif
-#if ( defined (CONFIG_MSTAR_NEW_FLIP_FUNCTION_ENABLE))
 #if (GFLIP_TIMER_TYPE == GFLIP_HR_TIMER)
-        spin_lock_irqsave(&spinlock_gflip, flags);
-        if(FALSE == hrtimer_active(&_stGflip_hrtimer)) //no call back timer, then add one
-        {
-            MS_BOOL bConTimer = FALSE, bWakeQue = FALSE;
-            MS_U32 u32Gopid = 0;
-
-            _stGflip_hrtimer.function = MDrv_GFLIP_MultiGOP_Timer_Callback;
-            _MDrv_GFLIP_MultiFlipBufWithTimer(&bConTimer, &bWakeQue, &u32Gopid);
-            hrtimer_start( &_stGflip_hrtimer, ns_to_ktime(MS_TO_NS(GFLIP_TIMER_CHECK_TIME)), HRTIMER_MODE_REL );
-        }
-        spin_unlock_irqrestore(&spinlock_gflip, flags);
-#else
+        gflip_queue_poll(MDrv_GFLIP_MultiGOP_Timer_Callback);
+#endif
+        spin_unlock_irqrestore(&spinlock_gflip, queue_flags);
+#if (GFLIP_TIMER_TYPE == GFLIP_HZ_TIMER)
         mb();
         if(FALSE == timer_pending(&_stGflip_timer)) //no call back timer, then add one
         {
@@ -2017,24 +1939,7 @@ MS_BOOL _MDrv_GFLIP_SetTLBMultiFlipInfo(MS_TLB_GFLIP_MULTIINFO* pTLBMultiFlipInf
                 goto _Release_Mutex;
             }
 
-            if(0 == gflip_wait_for_space(u32GopIdx, u32GwinIdx, *u32QEntry))
-            {
-#if ( defined (CONFIG_MSTAR_NEW_FLIP_FUNCTION_ENABLE))
-#if (GFLIP_TIMER_TYPE == GFLIP_HR_TIMER)
-                spin_lock_irqsave(&spinlock_gflip, flags);
-                if(FALSE == hrtimer_active(&_stGflip_hrtimer)) //no call back timer, then add one
-                {
-                    MS_BOOL bConTimer = FALSE, bWakeQue = FALSE;
-                    MS_U32 u32Gopid = 0;
-
-                    _stGflip_hrtimer.function = MDrv_GFLIP_MultiGOP_Timer_Callback;
-                    _MDrv_GFLIP_MultiFlipBufWithTimer(&bConTimer, &bWakeQue, &u32Gopid);
-                    hrtimer_start( &_stGflip_hrtimer, ns_to_ktime(MS_TO_NS(GFLIP_TIMER_CHECK_TIME)), HRTIMER_MODE_REL );
-                }
-                spin_unlock_irqrestore(&spinlock_gflip, flags);
-#endif
-#endif
-            }
+            gflip_wait_for_space(u32GopIdx, u32GwinIdx, *u32QEntry);
         }
 
         //since do not do the sync. with mutex/spinlock, the return of avaiable queue number maybe not accurate.
@@ -2051,6 +1956,11 @@ MS_BOOL _MDrv_GFLIP_SetTLBMultiFlipInfo(MS_TLB_GFLIP_MULTIINFO* pTLBMultiFlipInf
 _Release_Mutex:
     _MDrv_GFLIP_Mutex_Lock(u32GopIdx,FALSE);
     return bRet;
+#ifdef CONFIG_MSTAR_NEW_FLIP_FUNCTION_ENABLE
+invalid:
+    pTLBMultiFlipInfo->astTLBGopInfo[0].u32QEntry = 0;
+    return FALSE;
+#endif
 }
 #endif
 MS_BOOL MDrv_GFLIP_SetPixelIDAddr(MS_U32 u32GopIdx, MS_U32 u32GwinIdx, MS_PHY64 u32Addr, MS_U32 u32TagId, MS_U32 * u32QEntry, MS_U32 *u32Result)
@@ -2451,12 +2361,17 @@ MS_BOOL _MDrv_GFLIP_ClearFlipQueue(MS_U32 u32GopIdx,MS_U32 u32GwinIdx)
 {
 #ifdef CONFIG_MSTAR_NEW_FLIP_FUNCTION_ENABLE
     unsigned long flags;
+    MS_U32 slot;
 #endif
     if (u32GopIdx >= MAX_GOP_SUPPORT || u32GwinIdx >= MAX_GOP_GWIN ||
         !_MDrv_GFLIP_Mutex_Lock(u32GopIdx, TRUE))
         return FALSE;
 #ifdef CONFIG_MSTAR_NEW_FLIP_FUNCTION_ENABLE
     spin_lock_irqsave(&spinlock_gflip, flags);
+    for (slot = _u32GFlipInfoReadPtr[u32GopIdx][u32GwinIdx];
+         slot != _u32GFlipInfoWritePtr[u32GopIdx][u32GwinIdx];
+         slot = (slot + 1) % MAX_FLIP_ADDR_FIFO)
+        list_del(&gflip_payload[u32GopIdx][u32GwinIdx][slot].order);
 #endif
     /* Discard software queue entries only; this does not stop scanout. */
     _u32GFlipInfoWritePtr[u32GopIdx][u32GwinIdx] = 0;
@@ -2531,6 +2446,14 @@ int MDrv_GFLIP_Suspend(void)
     MS_U32 u32PaletteForm = 0;
     MS_U16 u16ClkGated = 0;
     MS_U16 u16tmp = 0;
+#if defined(CONFIG_MSTAR_NEW_FLIP_FUNCTION_ENABLE) && (GFLIP_TIMER_TYPE == GFLIP_HR_TIMER)
+    unsigned long flags;
+
+    spin_lock_irqsave(&spinlock_gflip, flags);
+    gflip_poll_paused = true;
+    spin_unlock_irqrestore(&spinlock_gflip, flags);
+    hrtimer_cancel(&_stGflip_hrtimer);
+#endif
 
     for(i=0;i<GFLIP_REG_BANKS;i++){
         if (i < 12)
@@ -2729,6 +2652,9 @@ int MDrv_GFLIP_Resume(void)
     int i,j;
     int GopIdx, GopBks;
     unsigned short GWinEnable[MAX_GOP_SUPPORT]={0};
+#if defined(CONFIG_MSTAR_NEW_FLIP_FUNCTION_ENABLE) && (GFLIP_TIMER_TYPE == GFLIP_HR_TIMER)
+    unsigned long flags;
+#endif
     MS_U32 u32GOPBitMask;
     MS_U16 u16tmp;
     MS_U32 u32RegForm = 0;
@@ -3003,6 +2929,13 @@ int MDrv_GFLIP_Resume(void)
     MHal_GFLIP_WriteGopReg(0x0, 0x0, REG_GOP_MUX_TRIGGER, REG_GOP_MUX_TRIGGER_BIT, REG_GOP_MUX_TRIGGER_BIT);
 #endif
     MHal_GFLIP_Fire(u32GOPBitMask);
+#if defined(CONFIG_MSTAR_NEW_FLIP_FUNCTION_ENABLE) && (GFLIP_TIMER_TYPE == GFLIP_HR_TIMER)
+    spin_lock_irqsave(&spinlock_gflip, flags);
+    gflip_poll_paused = false;
+    if (gflip_poll_pending)
+        gflip_start_poll();
+    spin_unlock_irqrestore(&spinlock_gflip, flags);
+#endif
     return 0;
 }
 

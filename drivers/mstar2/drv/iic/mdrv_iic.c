@@ -86,7 +86,6 @@
 #define SWI2C_READ			  0
 #define SWI2C_WRITE			 1
 #define I2C_ACKNOWLEDGE		 PULL_LOW
-#define I2C_NON_ACKNOWLEDGE	 PULL_HIGH
 #define I2C_ACCESS_DUMMY_TIME   7
 
 #define HIBYTE(value)  ((u8)((value) / 0x100))
@@ -247,17 +246,21 @@ static int pin_scl_get_level(u8 u8BusNum)
 	return gpio_get_value(g_IICBus[u8BusNum].u16PadSCL) ? PULL_HIGH : PULL_LOW;
 }
 
-static void pin_scl_check_high(u8 u8BusNum)
+static bool pin_scl_wait_high(u8 u8BusNum, u16 retries)
 {
-	u16 u16Retries = g_IICBus[u8BusNum].u16Retries;
-
 	pin_scl_set_high(u8BusNum);
 
-	while (u16Retries--)
+	while (retries--)
 	{
 		if(pin_scl_get_level(u8BusNum) == PULL_HIGH)
-			break;
+			return TRUE;
 	}
+	return FALSE;
+}
+
+static bool pin_scl_check_high(u8 u8BusNum)
+{
+	return pin_scl_wait_high(u8BusNum, g_IICBus[u8BusNum].u16Retries);
 }
 
 static void pin_sda_set_input(u8 u8BusNum)
@@ -321,18 +324,18 @@ static bool pin_scl_check_low(u8 u8BusNum)
 //  SDA _____
 //           \____________
 //
-// Return value: None
+// A busy bus can be retried; an expired SCL wait cannot.
 ////////////////////////////////////////////////////////////////////////////////
 /******************************************************************************/
-static bool IIC_Start(u8 u8BusNum)
+static int IIC_Start(u8 u8BusNum)
 {
-	bool bStatus = TRUE;    // success status
 	u16 u16Dummy = I2C_CHECK_PIN_DUMMY;
 
 	pin_sda_check_high(u8BusNum);
 	iic_delay(u8BusNum);
 
-	pin_scl_check_high(u8BusNum);
+	if (!pin_scl_check_high(u8BusNum))
+		return -ETIMEDOUT;
 	iic_delay(u8BusNum);
 
 	// check pin error
@@ -343,7 +346,7 @@ static bool IIC_Start(u8 u8BusNum)
 	{
 		pin_scl_set_high(u8BusNum);
 		pin_sda_set_high(u8BusNum);
-		bStatus = FALSE;
+		return -EBUSY;
 	}
 	else // success
 	{
@@ -354,14 +357,14 @@ static bool IIC_Start(u8 u8BusNum)
 				break;
 			if (u16Dummy==0)
 			{
-				return FALSE;
+				return -EBUSY;
 			}
 		}
 	DelayTaskUs_Poll(5);
 		pin_scl_set_low(u8BusNum);
 	}
 
-	return bStatus;     //vain
+	return 0;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -372,30 +375,26 @@ static bool IIC_Start(u8 u8BusNum)
 //                 _________
 //  SDA __________/
 ////////////////////////////////////////////////////////////////////////////////
-static void IIC_Stop(u8 u8BusNum)
+static bool IIC_Stop(u8 u8BusNum)
 {
-	u16 u16Dummy = I2C_CHECK_PIN_DUMMY;
+	bool high;
 	pin_scl_set_low(u8BusNum);
 	iic_delay(u8BusNum);
 	pin_sda_set_low(u8BusNum);
 
 	iic_delay(u8BusNum);
-	pin_scl_set_input(u8BusNum);
-	while (u16Dummy--)
-	{
-		if(pin_scl_get_level(u8BusNum) == PULL_HIGH)
-			break;
-	}
+	high = pin_scl_wait_high(u8BusNum, I2C_CHECK_PIN_DUMMY);
 	DelayTaskUs_Poll(5);
 	pin_sda_set_input(u8BusNum);
 	iic_delay(u8BusNum);
+	return high;
 }
 
 /******************************************************************************/
 ///Send 1 bytes data
 ///@param u8dat \b IN: 1 byte data to send
 /******************************************************************************/
-static bool SendByte(u8 u8BusNum, u8 u8dat)   // Be used int IIC_SendByte
+static int IIC_SendByte(u8 u8BusNum, u8 u8dat)
 {
 	u8	u8Mask = 0x80;
 	int bAck; // acknowledge bit
@@ -412,7 +411,8 @@ static bool SendByte(u8 u8BusNum, u8 u8dat)   // Be used int IIC_SendByte
 		}
 
 		iic_delay(u8BusNum);
-		pin_scl_check_high(u8BusNum);
+		if (!pin_scl_check_high(u8BusNum))
+			return -ETIMEDOUT;
 		iic_delay(u8BusNum);
 		pin_scl_set_low(u8BusNum);
 
@@ -422,7 +422,8 @@ static bool SendByte(u8 u8BusNum, u8 u8dat)   // Be used int IIC_SendByte
 	// recieve acknowledge
 	pin_sda_set_input(u8BusNum);
 	iic_delay(u8BusNum);
-	pin_scl_check_high(u8BusNum);
+	if (!pin_scl_check_high(u8BusNum))
+		return -ETIMEDOUT;
 
 	iic_delay(u8BusNum);
 	bAck = pin_sda_get_level(u8BusNum); // recieve acknowlege
@@ -443,25 +444,29 @@ static bool SendByte(u8 u8BusNum, u8 u8dat)   // Be used int IIC_SendByte
 	iic_delay(u8BusNum);
 	iic_delay(u8BusNum);
 
-	return (bAck)? TRUE: FALSE;
+	if (bAck == I2C_ACKNOWLEDGE)
+		return 0;
+	SWI2C_DBG_INFO("IIC[%d] write byte 0x%x fail!!\n", u8BusNum, u8dat);
+	return -EAGAIN;
 }
 
-/******************************************************************************/
-///Send 1 bytes data, this function will retry 5 times until success.
-///@param u8dat \b IN: 1 byte data to send
-///@return bool:
-///- TRUE: Success
-///- FALSE: Fail
-/******************************************************************************/
-static bool IIC_SendByte(u8 u8BusNum, u8 u8dat)
+static int IIC_SendBuffer(u8 bus, const u8 *buf, u16 len)
 {
-    u8 i;
-    //SWI2C_DBG_INFO("IIC[%d] writing byte 0x%x\n", u8BusNum, u8dat);
-    if (SendByte(u8BusNum, u8dat) == I2C_ACKNOWLEDGE)
-        return TRUE;
+	while (len--) {
+		int ret = IIC_SendByte(bus, *buf++);
 
-    SWI2C_DBG_INFO("IIC[%d] write byte 0x%x fail!!\n", u8BusNum, u8dat);
-    return FALSE;
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+static bool IIC_Retry(u8 bus, int ret, u16 retries)
+{
+	if (ret == -EBUSY && retries)
+		return TRUE;
+	/* A missing ACK clock leaves command acceptance unknown. */
+	return IIC_Stop(bus) && ret == -EAGAIN && retries;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -470,9 +475,9 @@ static bool IIC_SendByte(u8 u8BusNum, u8 u8dat)
 // Arguments: u8SlaveID - Slave ID (Address)
 //            trans_t - I2C_TRANS_WRITE/I2C_TRANS_READ
 ////////////////////////////////////////////////////////////////////////////////
-static bool IIC_AccessStart(u8 u8BusNum, u8 u8SlaveID, u8 trans_t)
+static int IIC_AccessStart(u8 u8BusNum, u8 u8SlaveID, u8 trans_t)
 {
-	u16 u16Retries;
+	int ret;
 
 	SWI2C_DBG_FUNC();
 
@@ -485,32 +490,33 @@ static bool IIC_AccessStart(u8 u8BusNum, u8 u8SlaveID, u8 trans_t)
 		u8SlaveID &= ~BIT0;
 	}
 
-	u16Retries = 1;
-	while (u16Retries--)
-	{
-		if ( IIC_Start(u8BusNum) == FALSE)
-		{
-			continue;
-		}
-
-		if ( IIC_SendByte(u8BusNum, u8SlaveID) == TRUE )  // check acknowledge
-		{
-			return TRUE;
-		}
-
-		IIC_Stop(u8BusNum);
-	}
-	return FALSE;
+	ret = IIC_Start(u8BusNum);
+	if (ret)
+		return ret;
+	return IIC_SendByte(u8BusNum, u8SlaveID);
 }
-/******************************************************************************/
-///Get 1 bytes data, this function will retry 5 times until success.
-///@param *u8dat \b IN: pointer to 1 byte data buffer for getting data
-///@return bool:
-///- TRUE: Success
-///- FALSE: Fail
-/******************************************************************************///
-//static bool IIC_GetByte(u8* pu8data)    // Auto generate ACK
-static u8 IIC_GetByte (u8 u8BusNum, u16 bAck)
+
+static int IIC_WriteMessage(u8 bus, u8 slave, u8 addr_len, const u8 *addr,
+			    u16 len, const u8 *data, int stop)
+{
+	u16 retries = g_IICBus[bus].u16Retries;
+
+	while (retries--) {
+		int ret = IIC_AccessStart(bus, slave, SWI2C_WRITE);
+
+		if (!ret)
+			ret = IIC_SendBuffer(bus, addr, addr_len);
+		if (!ret)
+			ret = IIC_SendBuffer(bus, data, len);
+		if (!ret)
+			return stop && !IIC_Stop(bus) ? -EIO : 0;
+		if (!IIC_Retry(bus, ret, retries))
+			break;
+	}
+	return -EIO;
+}
+
+static bool IIC_GetByte(u8 u8BusNum, u16 bAck, u8 *data)
 {
 	u8 ucReceive = 0;
 	u8 ucMask = 0x80;
@@ -520,7 +526,8 @@ static u8 IIC_GetByte (u8 u8BusNum, u16 bAck)
 	while ( ucMask )
 	{
 		iic_delay(u8BusNum);
-		pin_scl_check_high(u8BusNum);
+		if (!pin_scl_check_high(u8BusNum))
+			return FALSE;
 		iic_delay(u8BusNum);
 
 		if (pin_sda_get_level(u8BusNum) == PULL_HIGH)
@@ -541,13 +548,15 @@ static u8 IIC_GetByte (u8 u8BusNum, u16 bAck)
 		pin_sda_check_high(u8BusNum);  // non-acknowledge
 	}
 	iic_delay(u8BusNum);
-	pin_scl_check_high(u8BusNum);
+	if (!pin_scl_check_high(u8BusNum))
+		return FALSE;
 	iic_delay(u8BusNum);
 	pin_scl_set_low(u8BusNum);
 	iic_delay(u8BusNum);
 	iic_delay(u8BusNum);
 	iic_delay(u8BusNum);
-	return ucReceive;
+	*data = ucReceive;
+	return TRUE;
 }
 
 static bool IIC_CfgSpeedParam(u8 u8BusNum, u32 u32Speed_K)
@@ -814,13 +823,7 @@ void MDrv_SW_IIC_Enable( U8 u8ChIIC, B16 bEnable )
 /******************************************************************************/
 int MDrv_SW_IIC_WriteBytes(u8 u8BusNum, u8 u8SlaveID, u8 AddrCnt, u8* pu8addr, u16 u16size, u8* pBuf)
 {
-
-	int bRet = -EIO;
-	u16 u16Retries = g_IICBus[u8BusNum].u16Retries;
-	u8 AddrCnt_temp=0;
-	u16 u16size_temp=0;
-	u8* pu8addr_temp=(u8*)NULL;
-	u8* pBuf_temp=(u8*)NULL;
+	int bRet;
 	SWI2C_DBG_FUNC();
 
 	if(u8BusAllocNum == 0)
@@ -837,46 +840,7 @@ int MDrv_SW_IIC_WriteBytes(u8 u8BusNum, u8 u8SlaveID, u8 AddrCnt, u8* pu8addr, u
 		return -ENOENT;
 	}
 
-	while (u16Retries--)
-	{
-		AddrCnt_temp = AddrCnt;
-		u16size_temp = u16size;
-		pu8addr_temp =  (u8*)pu8addr;
-		pBuf_temp	=  (u8*)pBuf;
-		if (IIC_AccessStart(u8BusNum, u8SlaveID, SWI2C_WRITE) == FALSE)
-		{
-			if( u16Retries )
-				continue;
-			else
-				goto fail;
-		}
-
-		while (AddrCnt_temp)
-		{
-			AddrCnt_temp--;
-			if (IIC_SendByte(u8BusNum,*pu8addr_temp) == FALSE)
-			{
-				goto fail;
-			}
-			pu8addr_temp++;
-		}
-		while (u16size_temp) // loop of writting data
-		{
-			u16size_temp-- ;
-			if (IIC_SendByte(u8BusNum,*pBuf_temp) == FALSE)
-			{
-				goto fail;
-			}
-			pBuf_temp++; // next byte pointer
-		}
-		bRet = 0;
-		break;
-fail:
-		IIC_Stop(u8BusNum);
-		bRet = -EIO;
-	}
-
-	IIC_Stop(u8BusNum);
+	bRet = IIC_WriteMessage(u8BusNum, u8SlaveID, AddrCnt, pu8addr, u16size, pBuf, TRUE);
 	IIC_MUTEX_UNLOCK(u8BusNum);
 	IIC_MUTEX_S_UNLOCK();
 	UNLOCK_HW_SEM();
@@ -900,12 +864,7 @@ EXPORT_SYMBOL(MDrv_SW_IIC_WriteBytes);
  /******************************************************************************/
 int MDrv_SW_IIC_WriteBytesStop(u8 u8BusNum, u8 u8SlaveID, u8 AddrCnt, u8* pu8addr, u16 u16size, u8* pBuf, int bGenStop)
 {
-	int bRet = -EIO;
-	u16 u16Retries = g_IICBus[u8BusNum].u16Retries;
-	u8 AddrCnt_temp=0;
-	u16 u16size_temp=0;
-	u8* pu8addr_temp=(u8*)NULL;
-	u8* pBuf_temp=(u8*)NULL;
+	int bRet;
 	SWI2C_DBG_FUNC();
 
 	if (u8BusAllocNum == 0)
@@ -922,57 +881,7 @@ int MDrv_SW_IIC_WriteBytesStop(u8 u8BusNum, u8 u8SlaveID, u8 AddrCnt, u8* pu8add
 		return -ENOENT;
 	}
 
-	while (u16Retries--)
-	{
-		AddrCnt_temp = AddrCnt;
-		u16size_temp = u16size;
-		pu8addr_temp = (u8*)pu8addr;
-		pBuf_temp	= (u8*)pBuf;
-		if (IIC_AccessStart(u8BusNum, u8SlaveID, SWI2C_WRITE) == FALSE)
-		{
-			if(u16Retries)
-				continue;
-			else
-				goto fail;
-		}
-
-		while (AddrCnt_temp)
-		{
-			AddrCnt_temp--;
-			if (IIC_SendByte(u8BusNum, *pu8addr_temp) == FALSE)
-			{
-				goto fail;
-			}
-			pu8addr_temp++;
-		}
-		while (u16size_temp) // loop of writting data
-		{
-			u16size_temp-- ;
-			if (IIC_SendByte(u8BusNum, *pBuf_temp) == FALSE)
-			{
-				goto fail;
-			}
-			pBuf_temp++; // next byte pointer
-		 }
-		bRet = 0;
-		break;
-fail:
-		IIC_Stop(u8BusNum);
-		bRet = -EIO;
-	}
-	
-
-	if (bRet >= 0)
-	{
-		if (bGenStop)
-		{
-			IIC_Stop(u8BusNum);
-		}
-	}
-	else
-	{
-		IIC_Stop(u8BusNum);
-	}
+	bRet = IIC_WriteMessage(u8BusNum, u8SlaveID, AddrCnt, pu8addr, u16size, pBuf, bGenStop);
 
 	IIC_MUTEX_UNLOCK(u8BusNum);
 	IIC_MUTEX_S_UNLOCK();
@@ -999,9 +908,7 @@ int MDrv_SW_IIC_ReadBytes(u8 u8BusNum, u8 u8SlaveID, u8 ucSubAdr, u8* paddr, u16
 	int bRet = -EIO;
 	u16 u16Retries = g_IICBus[u8BusNum].u16Retries;
 	u8* pu8addr_temp=(u8*)NULL;
-	u8* paddr_temp=(u8*)NULL;
 	u16 ucBufLen_temp=0;
-	u8 ucSubAdr_temp=0;
 	SWI2C_DBG_FUNC();
 
 	if(u8BusAllocNum == 0)
@@ -1020,58 +927,45 @@ int MDrv_SW_IIC_ReadBytes(u8 u8BusNum, u8 u8SlaveID, u8 ucSubAdr, u8* paddr, u16
 
 	while (u16Retries--)
 	{
+		int ret = 0;
+
 		ucBufLen_temp = ucBufLen;
-		ucSubAdr_temp = ucSubAdr;
 		pu8addr_temp  = (u8*)pBuf;
-		paddr_temp	= (u8*)paddr;
-		if((g_I2CReadMode[u8BusNum]!=E_SWI2C_READ_MODE_DIRECT) && (ucSubAdr_temp>0) && (paddr_temp))
+		if (g_I2CReadMode[u8BusNum] != E_SWI2C_READ_MODE_DIRECT && ucSubAdr && paddr)
 		{
-			if (IIC_AccessStart(u8BusNum, u8SlaveID, SWI2C_WRITE) == FALSE)
+			ret = IIC_AccessStart(u8BusNum, u8SlaveID, SWI2C_WRITE);
+			if (!ret)
+				ret = IIC_SendBuffer(u8BusNum, paddr, ucSubAdr);
+			if (!ret && g_I2CReadMode[u8BusNum] == E_SWI2C_READ_MODE_DIRECTION_CHANGE_STOP_START)
 			{
-				if( u16Retries )
-					continue;
-				else
-					goto fail;
-			}
-
-			while (ucSubAdr_temp)
-			{
-				ucSubAdr_temp--;
-				if (IIC_SendByte(u8BusNum,*paddr_temp) == FALSE)
-				{
-					goto fail;
-				}
-				paddr_temp++;
-			}
-
-			if(g_I2CReadMode[u8BusNum] == E_SWI2C_READ_MODE_DIRECTION_CHANGE_STOP_START)
-			{
-				IIC_Stop(u8BusNum);
+				if (!IIC_Stop(u8BusNum))
+					goto unlock;
 			}
 		}
 
-		if (IIC_AccessStart(u8BusNum, u8SlaveID, SWI2C_READ) == FALSE)
+		if (!ret)
+			ret = IIC_AccessStart(u8BusNum, u8SlaveID, SWI2C_READ);
+		if (ret)
 		{
-			if( u16Retries )
+			if (IIC_Retry(u8BusNum, ret, u16Retries))
 				continue;
-			else
-				goto fail;
+			goto unlock;
 		}
 
 		while (ucBufLen_temp--) // loop to burst read
 		{
-			*pu8addr_temp = IIC_GetByte(u8BusNum, ucBufLen_temp); // receive byte
+			if (!IIC_GetByte(u8BusNum, ucBufLen_temp, pu8addr_temp))
+				goto stop;
 			pu8addr_temp++; // next byte pointer
 		}
 		bRet = 0;
 		break;
-fail:
-		IIC_Stop(u8BusNum);
-		bRet = -EIO;
 	}
 
-	IIC_Stop(u8BusNum);
-	//IIC_UnuseBus(u8BusNum);
+stop:
+	if (!IIC_Stop(u8BusNum))
+		bRet = -EIO;
+unlock:
 	IIC_MUTEX_UNLOCK(u8BusNum);
 	IIC_MUTEX_S_UNLOCK();
 	UNLOCK_HW_SEM();
@@ -1130,7 +1024,8 @@ u16 MDrv_SW_IIC_Read2Bytes(u8 u8BusNum, u8 u8SlaveID, u8 u8addr)
 	u8 u8Data[2]={0, 0};
 	SWI2C_DBG_FUNC();
 
-	MDrv_SW_IIC_ReadBytes(u8BusNum, u8SlaveID, 1, &u8addr, 2, u8Data);
+	if (MDrv_SW_IIC_ReadBytes(u8BusNum, u8SlaveID, 1, &u8addr, 2, u8Data) < 0)
+		return 0;
 	return ( (((u16)u8Data[0]) << 8) | u8Data[1] );
 }
 EXPORT_SYMBOL(MDrv_SW_IIC_Read2Bytes);
@@ -1155,16 +1050,16 @@ int MDrv_SW_IIC_WriteByteDirectly(u8 u8BusNum, u8 u8SlaveID, u8 u8Data)
 		return -ENOENT;
 	}
 
-	IIC_Start(u8BusNum);
-	if (IIC_SendByte(u8BusNum, (u8SlaveID & ~BIT0)) == FALSE)
+	if (IIC_AccessStart(u8BusNum, u8SlaveID, SWI2C_WRITE))
 		goto fail;
-	if (IIC_SendByte(u8BusNum, u8Data) == FALSE)
+	if (IIC_SendByte(u8BusNum, u8Data))
 		goto fail;
 
 	bRet = 0;
 
 fail:
-	IIC_Stop(u8BusNum);
+	if (!IIC_Stop(u8BusNum))
+		bRet = -EIO;
 	//IIC_UnuseBus(u8BusNum);
 	IIC_MUTEX_UNLOCK(u8BusNum);
 	IIC_MUTEX_S_UNLOCK();
@@ -1194,28 +1089,27 @@ int MDrv_SW_IIC_Write4Bytes(u8 u8BusNum, u8 u8SlaveID, u32 u32Data, u8 u8EndData
 		return -ENOENT;
 	}
 
-	IIC_Start(u8BusNum);
-	//send address
-	if(IIC_SendByte(u8BusNum,(u8SlaveID & ~BIT0))==FALSE)
+	if (IIC_AccessStart(u8BusNum, u8SlaveID, SWI2C_WRITE))
 		goto fail;
 
 	//send 4 bytes
-	if(IIC_SendByte(u8BusNum,(u8)((u32Data)>>24) ) == FALSE )
+	if (IIC_SendByte(u8BusNum, (u8)(u32Data >> 24)))
 		goto fail;
-	if(IIC_SendByte(u8BusNum,(u8)((u32Data)>>16) ) == FALSE )
+	if (IIC_SendByte(u8BusNum, (u8)(u32Data >> 16)))
 		goto fail;
-	if(IIC_SendByte(u8BusNum,(u8)((u32Data)>>8) ) == FALSE )
+	if (IIC_SendByte(u8BusNum, (u8)(u32Data >> 8)))
 		goto fail;
-	if(IIC_SendByte(u8BusNum,(u8)((u32Data)>>0) ) == FALSE )
+	if (IIC_SendByte(u8BusNum, (u8)u32Data))
 		goto fail;
-	if(IIC_SendByte(u8BusNum,u8EndData)==FALSE)
+	if (IIC_SendByte(u8BusNum, u8EndData))
 		goto fail;
 
 	bRet = 0;
 
 fail:
 
-	IIC_Stop(u8BusNum);
+	if (!IIC_Stop(u8BusNum))
+		bRet = -EIO;
 	//IIC_UnuseBus(u8BusNum);
 	IIC_MUTEX_UNLOCK(u8BusNum);
 	IIC_MUTEX_S_UNLOCK();
@@ -1227,10 +1121,7 @@ EXPORT_SYMBOL(MDrv_SW_IIC_Write4Bytes);
 
 int MDrv_SW_IIC_WriteByteArrayDirectly(u8 u8BusNum, u8 u8SlaveID, u16 u16size, u8* pu8Data, int stop)
 {
-    int bRet = -EIO;
-    u16 u16Retries = g_IICBus[u8BusNum].u16Retries;
-    u16 u16size_temp=0;
-    u8* pu8Data_temp=(u8*)NULL;
+    int bRet;
 
     SWI2C_DBG_FUNC();
 
@@ -1242,40 +1133,8 @@ int MDrv_SW_IIC_WriteByteArrayDirectly(u8 u8BusNum, u8 u8SlaveID, u16 u16size, u
         return -ENOENT;
     }
 
-    while (u16Retries--)
-    {
-        u16size_temp = u16size;
-        pu8Data_temp = (u8*)pu8Data;
-
-        if (IIC_AccessStart(u8BusNum, u8SlaveID, SWI2C_WRITE) == FALSE)
-        {
-            if( u16Retries )
-                continue;
-            else
-                goto fail;
-        }
-
-        while (u16size_temp)
-        {
-            u16size_temp--;
-            if (IIC_SendByte(u8BusNum, *pu8Data_temp) == FALSE) {
-                goto fail;
-            }
-            pu8Data_temp++;
-        }
-        bRet = u16size;
-        break;
-fail:
-        IIC_Stop(u8BusNum);
-        bRet = -EIO;
-    }
-
-    if (stop)
-    {
-        IIC_Stop(u8BusNum);
-    }
-
-    return bRet;
+    bRet = IIC_WriteMessage(u8BusNum, u8SlaveID, 0, NULL, u16size, pu8Data, stop);
+    return bRet ? bRet : u16size;
 }
 EXPORT_SYMBOL(MDrv_SW_IIC_WriteByteArrayDirectly);
 
@@ -1298,36 +1157,34 @@ int MDrv_SW_IIC_ReadByteArrayDirectly(u8 u8BusNum, u8 u8SlaveID, u16 u16size, u8
 
     while (u16Retries--)
     {
+        int ret = IIC_AccessStart(u8BusNum, u8SlaveID, SWI2C_READ);
+
         u16size_temp = u16size;
         pu8Data_temp  = (u8*)pu8Data;
 
-        if (IIC_AccessStart(u8BusNum, u8SlaveID, SWI2C_READ) == FALSE)
+        if (ret)
         {
-            if( u16Retries )
+            if (IIC_Retry(u8BusNum, ret, u16Retries))
                 continue;
-            else
-            {
-                goto fail;
-            }
+            return -EIO;
         }
 
         while(u16size_temp)
         {
             u16size_temp--;
-            *pu8Data_temp = IIC_GetByte((u8BusNum), u16size_temp); // receive byte, generate
+            if (!IIC_GetByte(u8BusNum, u16size_temp, pu8Data_temp))
+            {
+                IIC_Stop(u8BusNum);
+                return -EIO;
+            }
             pu8Data_temp++; // next byte pointer
         }
         bRet = u16size;
         break;
-fail:
-        IIC_Stop(u8BusNum);
-        bRet = -EIO;
     }
 
-    if (stop)
-    {
-        IIC_Stop(u8BusNum);
-    }
+    if (stop && !IIC_Stop(u8BusNum))
+        bRet = -EIO;
 
     return bRet;
 }
@@ -1419,8 +1276,9 @@ HW_IIC_Write_Start:
     s32RetCountIIC = u32BufSizeIIC;
 
 HW_IIC_Write_End:
-    MHal_IIC_Stop(u32BaseReg);
-    if((retryCount > 0) && (s32RetCountIIC < 0))
+    if (!MHal_IIC_Stop(u32BaseReg) && s32RetCountIIC >= 0)
+        s32RetCountIIC = -ETIMEDOUT;
+    else if ((retryCount > 0) && (s32RetCountIIC < 0))
     {
         MHal_HWI2C_Reset_ALL(u32BaseReg, TRUE);
         MHal_HWI2C_Reset_ALL(u32BaseReg, FALSE);
@@ -1497,20 +1355,17 @@ HW_IIC_Write_Start:
     s32RetCountIIC = u16BufSizeIIC;
 
 HW_IIC_Write_End:
-    if((retryCount > 0) && (s32RetCountIIC < 0))
+    if (s32RetCountIIC < 0)
     {
-        //MHal_HWI2C_Reset_ALL(u32BaseReg, TRUE);
-        //MHal_HWI2C_Reset_ALL(u32BaseReg, FALSE);
-        //IIC_DBG(printk("[%s][%d] Reset IIC \n", __FUNCTION__, __LINE__));
-        retryCount--;
         MHal_IIC_Stop(u32BaseReg);
-        goto HW_IIC_Write_Start;
+        if (retryCount > 0)
+        {
+            retryCount--;
+            goto HW_IIC_Write_Start;
+        }
     }
-    else
-    {
-        if (stop || s32RetCountIIC < 0)
-            MHal_IIC_Stop(u32BaseReg);
-    }
+    else if (stop && !MHal_IIC_Stop(u32BaseReg))
+        s32RetCountIIC = -ETIMEDOUT;
 
     if(retryCount == 0)
         printk(KERN_DEBUG "[IIC] Write to slave ID 0x%x failed. Please check slave id or port is correct \n", u8SlaveIdIIC);
@@ -1583,7 +1438,11 @@ HW_IIC_Read_Start:
         }
     }
 
-    MHal_IIC_Stop(u32BaseReg);
+    if (!MHal_IIC_Stop(u32BaseReg))
+    {
+        s32RetCountIIC = -ETIMEDOUT;
+        goto HW_IIC_Read_Out;
+    }
 
     udelay(5);
 
@@ -1617,8 +1476,9 @@ HW_IIC_Read_Start:
     s32RetCountIIC = u32BufSizeIIC;
 
 HW_IIC_Read_End:
-    MHal_IIC_Stop(u32BaseReg);
-    if((retryCount > 0) && (s32RetCountIIC < 0))
+    if (!MHal_IIC_Stop(u32BaseReg) && s32RetCountIIC >= 0)
+        s32RetCountIIC = -ETIMEDOUT;
+    else if ((retryCount > 0) && (s32RetCountIIC < 0))
     {
         MHal_HWI2C_Reset_ALL(u32BaseReg, TRUE);
         MHal_HWI2C_Reset_ALL(u32BaseReg, FALSE);
@@ -1627,6 +1487,7 @@ HW_IIC_Read_End:
         goto HW_IIC_Read_Start;
     }
 
+HW_IIC_Read_Out:
     if(retryCount == 0)
         printk(KERN_DEBUG "[IIC] Read from slave ID 0x%x failed. Please check slave id or port is correct \n", u8SlaveIdIIC);
 
@@ -1700,20 +1561,17 @@ HW_IIC_Read_Start:
     s32RetCountIIC = u16BufSizeIIC;
 
 HW_IIC_Read_End:
-    if((retryCount > 0) && (s32RetCountIIC < 0))
+    if (s32RetCountIIC < 0)
     {
-        //MHal_HWI2C_Reset_ALL(u32BaseReg, TRUE);
-        //MHal_HWI2C_Reset_ALL(u32BaseReg, FALSE);
-        //IIC_DBG(printk("[%s][%d] Reset IIC \n", __FUNCTION__, __LINE__));
-        retryCount--;
         MHal_IIC_Stop(u32BaseReg);
-        goto HW_IIC_Read_Start;
+        if (retryCount > 0)
+        {
+            retryCount--;
+            goto HW_IIC_Read_Start;
+        }
     }
-    else
-    {
-        if (stop || s32RetCountIIC < 0)
-            MHal_IIC_Stop(u32BaseReg);
-    }
+    else if (stop && !MHal_IIC_Stop(u32BaseReg))
+        s32RetCountIIC = -ETIMEDOUT;
 
     if(retryCount == 0)
         printk(KERN_DEBUG "[IIC] Read from slave ID 0x%x failed. Please check slave id or port is correct \n", u8SlaveIdIIC);
