@@ -713,8 +713,12 @@ EXPORT_SYMBOL(release_ir_boost_event);
 struct mstar_key_debounce {
 	unsigned int code;
 	unsigned int interval_ms;
+	u64 generation;
+};
+
+struct mstar_debounce_press {
+	u64 generation;
 	u64 last_press;
-	bool seen_press;
 };
 
 static struct mstar_key_debounce mstar_debounce[MSTAR_DEBOUNCE_SLOTS];
@@ -779,21 +783,18 @@ static ssize_t input_debounce_key_store(struct kobject *kobj,
 		if (!mstar_debounce[i].code && free_slot < 0)
 			free_slot = i;
 	}
-	if (!interval) {
-		if (slot >= 0)
-			memset(&mstar_debounce[slot], 0,
-			       sizeof(mstar_debounce[slot]));
-	} else {
-		if (slot < 0)
-			slot = free_slot;
+	if (slot < 0 && interval) {
+		slot = free_slot;
 		if (slot < 0) {
 			ret = -ENOSPC;
 			goto unlock;
 		}
-		mstar_debounce[slot] = (struct mstar_key_debounce) {
-			.code = code,
-			.interval_ms = interval,
-		};
+	}
+	if (slot >= 0) {
+		mstar_debounce[slot].code = interval ? code : 0;
+		mstar_debounce[slot].interval_ms = interval;
+		/* Invalidate this slot's history on every device, even on reuse. */
+		mstar_debounce[slot].generation++;
 	}
 	ret = 0;
 unlock:
@@ -809,10 +810,16 @@ static struct kobj_attribute input_debounce_key_attr =
 	__ATTR(input_debounce_key, 0660, input_debounce_key_show,
 	       input_debounce_key_store);
 
+static void mstar_debounce_release(struct device *dev, void *res)
+{
+	/* Identifies the history to devres, which frees it on release. */
+}
+
 /* Called with dev->event_lock held, before changing dev->key. */
 static bool mstar_debounce_drop(struct input_dev *dev, unsigned int code,
 				int value)
 {
+	struct mstar_debounce_press *presses;
 	unsigned long flags;
 	unsigned int i;
 	bool drop = false;
@@ -834,14 +841,24 @@ static bool mstar_debounce_drop(struct input_dev *dev, unsigned int code,
 		}
 		if (test_bit(code, dev->key))
 			break;
+		presses = devres_find(&dev->dev, mstar_debounce_release,
+				      NULL, NULL);
+		if (!presses) {
+			presses = devres_alloc(mstar_debounce_release,
+					       sizeof(*presses) * MSTAR_DEBOUNCE_SLOTS,
+					       GFP_ATOMIC);
+			if (!presses)
+				break;
+			devres_add(&dev->dev, presses);
+		}
 		now = get_jiffies_64();
-		if (entry->seen_press &&
-		    time_before64(now, entry->last_press +
+		if (presses[i].generation == entry->generation &&
+		    time_before64(now, presses[i].last_press +
 				  msecs_to_jiffies(entry->interval_ms))) {
 			drop = true;
 		} else {
-			entry->seen_press = true;
-			entry->last_press = now;
+			presses[i].generation = entry->generation;
+			presses[i].last_press = now;
 		}
 		break;
 	}
