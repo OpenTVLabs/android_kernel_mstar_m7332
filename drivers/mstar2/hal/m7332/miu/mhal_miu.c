@@ -952,10 +952,13 @@ MS_BOOL HAL_MIU_Save(void)
     MS_U16 u16idx;
     MS_U16 u16idx1;
 
-    HAL_MIU_Remove_ADCDMA_Protect();
-    if(MIU_PROTECT_INFO == NULL)
-        MIU_PROTECT_INFO = (MIU_Protect_Info*)kmalloc( 1 * sizeof(MIU_Protect_Info), GFP_KERNEL);
+    if (!MIU_PROTECT_INFO) {
+        MIU_PROTECT_INFO = kmalloc(sizeof(*MIU_PROTECT_INFO), GFP_KERNEL);
+        if (!MIU_PROTECT_INFO)
+            return FALSE;
+    }
 
+    HAL_MIU_Remove_ADCDMA_Protect();
     HAL_MIU_PM_Write4Byte(REG_PM_PROTECT_INFO_ADDR, virt_to_phys(MIU_PROTECT_INFO) );
 
     MIU_PROTECT_INFO[0].u16CheckMagicNumber = 0x1234;
@@ -1009,6 +1012,9 @@ MS_BOOL HAL_MIU_Restore(void)
 {
     MS_U16 u16idx;
     MS_U16 u16idx1;
+
+    if (!MIU_PROTECT_INFO)
+        return FALSE;
 
     //dram size
     HAL_MIU_WriteByte(MIU_PROTECT_DDR_SIZE, MIU_DRAMSIZE[0]);
