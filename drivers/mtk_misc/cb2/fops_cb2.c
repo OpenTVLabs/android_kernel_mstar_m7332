@@ -385,12 +385,11 @@ static int cb_open(struct inode *inode, struct file *file)
 	return 0;
 }
 
-extern void _CB_ClearPendingEventEntries(void);
-extern void _CB_ClearCbIdArray(void);
-
 static int cb_release(struct inode *inode, struct file *file)
 {
+#if CB_MULTIPROCESS
 	_CB_ClearPendingEventEntries();
+#endif
 	_CB_ClearCbIdArray();
 #ifdef CB_TIEMR_DEBUG
 	kfree(file->private_data);

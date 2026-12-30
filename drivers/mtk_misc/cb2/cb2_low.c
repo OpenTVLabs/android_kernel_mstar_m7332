@@ -78,6 +78,7 @@
 #include <linux/delay.h>
 #include <linux/wait.h>
 #include <linux/sched.h>
+#include <linux/sched/signal.h>
 
 //-----------------------------------------------------------------------------
 // Static variables
@@ -97,6 +98,120 @@ static int iStopEventCount = 0;
 DECLARE_WAIT_QUEUE_HEAD(qCbStopWaitQueue);
 static int iCbCount = 0;
 
+DECLARE_WAIT_QUEUE_HEAD(cb_power_wq);
+static struct cb_power_client power_clients[CB_FCT_NUM];
+static bool primary_started;
+
+bool cb_power_started(void)
+{
+	return READ_ONCE(primary_started);
+}
+
+static bool is_power_id(CB_FCT_ID_T id)
+{
+	return id == CB2_DRV_PDWNC_POWER_STATE || id == CB2_DRV_PDWNC_POWER_STATE2;
+}
+
+static bool power_client_alive(struct pid *pid)
+{
+	struct task_struct *task;
+	bool alive;
+
+	rcu_read_lock();
+	task = pid_task(pid, PIDTYPE_TGID);
+	alive = task && atomic_read(&task->signal->live);
+	rcu_read_unlock();
+	return alive;
+}
+
+static void unlink_event_locked(CB_CALLBACK_EVENT_T *event)
+{
+	DLIST_REMOVE(event, &_qCbEvent, rLink);
+	iCbCount--;
+}
+
+static void discard_events_locked(CB_FCT_ID_T id, bool power_only)
+{
+	CB_CALLBACK_EVENT_T *event, *next;
+
+	for (event = _qCbEvent.pt_head; event; event = next) {
+		next = event->rLink.pt_next;
+		if (event->rGetCb.eFctId != id || (power_only && !event->power_notify))
+			continue;
+		unlink_event_locked(event);
+		kfree(event);
+	}
+}
+
+static void set_power_client_locked(CB_FCT_ID_T id, pid_t tgid)
+{
+	struct cb_power_client *client = &power_clients[id];
+	struct pid *pid = NULL;
+
+	if (tgid > 0) {
+		/* GET matches current->tgid, not a namespace-relative PID. */
+		rcu_read_lock();
+		pid = get_pid(find_pid_ns(tgid, &init_pid_ns));
+		rcu_read_unlock();
+	}
+	if (client->pid == pid) {
+		put_pid(pid);
+		return;
+	}
+
+	/* CB_SEND_CALLBACK can queue unrelated events even for the same ID. */
+	discard_events_locked(id, true);
+	put_pid(client->pid);
+	client->pid = pid;
+	client->generation++;
+	client->state = CB_POWER_IDLE;
+	wake_up_all(&cb_power_wq);
+}
+
+static bool power_connected_locked(CB_FCT_ID_T id, const struct cb_power_client *client)
+{
+	if (client->generation != power_clients[id].generation)
+		return false;
+	if (power_client_alive(client->pid))
+		return true;
+
+	_arCbId[id] = 0;
+	set_power_client_locked(id, 0);
+	return false;
+}
+
+void cb_power_ack(CB_FCT_ID_T id)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&mt53xx_cb_lock, flags);
+	/* ACK carries only the channel: after GET a late ACK is indistinguishable. */
+	if (power_clients[id].state != CB_POWER_DEQUEUED) {
+		spin_unlock_irqrestore(&mt53xx_cb_lock, flags);
+		return;
+	}
+	power_clients[id].state = CB_POWER_IDLE;
+	spin_unlock_irqrestore(&mt53xx_cb_lock, flags);
+	wake_up_all(&cb_power_wq);
+}
+
+bool cb_power_pending(CB_FCT_ID_T id, const struct cb_power_client *client,
+		      bool expire)
+{
+	unsigned long flags;
+	bool pending;
+
+	spin_lock_irqsave(&mt53xx_cb_lock, flags);
+	pending = power_connected_locked(id, client) &&
+		  power_clients[id].state != CB_POWER_IDLE;
+	if (pending && expire) {
+		power_clients[id].state = CB_POWER_IDLE;
+		discard_events_locked(id, true);
+	}
+	spin_unlock_irqrestore(&mt53xx_cb_lock, flags);
+	return pending;
+}
+
 //-----------------------------------------------------------------------------
 // Static functions
 //-----------------------------------------------------------------------------
@@ -108,13 +223,21 @@ static int iCbCount = 0;
  *  @retval CBR_ERR_SYS     Internal system error.
  */
 //-----------------------------------------------------------------------------
-static INT32 _CbPutEvent(CB_CALLBACK_EVENT_T * prCbEv)
+static INT32 _CbPutEvent(CB_CALLBACK_EVENT_T *prCbEv, struct cb_power_client *client)
 {
 	unsigned long rState;
 
+	prCbEv->power_notify = client != NULL;
 	spin_lock_irqsave(&mt53xx_cb_lock, rState);
+	if (client && !power_connected_locked(prCbEv->rGetCb.eFctId, client)) {
+		spin_unlock_irqrestore(&mt53xx_cb_lock, rState);
+		kfree(prCbEv);
+		return CBR_NOT_EXIST;
+	}
 	DLIST_INSERT_TAIL(prCbEv, &_qCbEvent, rLink);
 	iCbCount++;
+	if (client)
+		power_clients[prCbEv->rGetCb.eFctId].state = CB_POWER_QUEUED;
 	spin_unlock_irqrestore(&mt53xx_cb_lock, rState);
 
 	wake_up_interruptible_all(&_rWq);
@@ -154,9 +277,6 @@ void _CB_Init(void)
  */
 //-----------------------------------------------------------------------------
 
-unsigned int isPowerStateRegistered = 0;
-unsigned int is2ndPowerStateRegistered = 0;
-
 INT32 _CB_RegCbFct(CB_FCT_ID_T eFctId, INT32 i4SubId, pid_t rCbPid)
 {
 	BOOL fgWakeUp = FALSE;
@@ -170,12 +290,17 @@ INT32 _CB_RegCbFct(CB_FCT_ID_T eFctId, INT32 i4SubId, pid_t rCbPid)
 #endif
 	spin_lock_irqsave(&mt53xx_cb_lock, rState);
 	if (eFctId < CB_FCT_NUM) {
-		if ((_arCbId[eFctId] != (pid_t) 0) &&
-		    (_arCbId[eFctId] != rCbPid)) {
+		if (_arCbId[eFctId] != rCbPid && (_arCbId[eFctId] || iCbCount)) {
 			fgWakeUp = TRUE;
 		}
 
 		_arCbId[eFctId] = rCbPid;
+		if (is_power_id(eFctId)) {
+			set_power_client_locked(eFctId, rCbPid);
+			/* Factory startup gate, not a claim that primary is still live. */
+			if (eFctId == CB2_DRV_PDWNC_POWER_STATE && rCbPid > 0)
+				WRITE_ONCE(primary_started, true);
+		}
 	}
 	spin_unlock_irqrestore(&mt53xx_cb_lock, rState);
 #if 0
@@ -193,14 +318,6 @@ INT32 _CB_RegCbFct(CB_FCT_ID_T eFctId, INT32 i4SubId, pid_t rCbPid)
 	   printk("*** Thread 0x%x registers callback (0x%x, 0x%x)\n",
 	   (INT32)current, (INT32)eFctId, (INT32)i4SubId);
 	 */
-	if(eFctId == CB2_DRV_PDWNC_POWER_STATE)
-	{
-		isPowerStateRegistered = 1;
-	}
-	if(eFctId == CB2_DRV_PDWNC_POWER_STATE2)
-	{
-	  is2ndPowerStateRegistered = 1;
-	}
 	return CBR_OK;
 }
 
@@ -458,6 +575,11 @@ INT32 _CB_UnRegCbFct(CB_FCT_ID_T eFctId, INT32 i4SubId, pid_t rCbPid)
 	spin_lock_irqsave(&mt53xx_cb_lock, rState);
 	if (rCbPid != _arCbId[eFctId] || !_arCbId[eFctId])
 		goto done;
+	if (is_power_id(eFctId)) {
+		_arCbId[eFctId] = 0;
+		set_power_client_locked(eFctId, 0);
+		goto done;
+	}
 
 	// Stop incoming events.
 	iStopEventCount++;
@@ -515,7 +637,8 @@ INT32 _CB_UnRegCbFct(CB_FCT_ID_T eFctId, INT32 i4SubId, pid_t rCbPid)
  *  @retval CBR_NO_MEM      Out of memory.
  */
 //-----------------------------------------------------------------------------
-INT32 _CB_PutEvent(CB_FCT_ID_T eFctId, INT32 i4TagSize, void *pvTag)
+static INT32 cb_put_event(CB_FCT_ID_T eFctId, INT32 i4TagSize, void *pvTag,
+			  struct cb_power_client *client)
 {
 	CB_CALLBACK_EVENT_T *prCbEv;
 	UINT32 flags;
@@ -565,8 +688,32 @@ INT32 _CB_PutEvent(CB_FCT_ID_T eFctId, INT32 i4TagSize, void *pvTag)
 	memcpy((void *) ((UPTR) prCbEv + sizeof(CB_CALLBACK_EVENT_T)),
 	       pvTag, i4TagSize);
 
-	_CbPutEvent(prCbEv);
-	return CBR_OK;
+	return _CbPutEvent(prCbEv, client);
+}
+
+INT32 _CB_PutEvent(CB_FCT_ID_T eFctId, INT32 i4TagSize, void *pvTag)
+{
+	return cb_put_event(eFctId, i4TagSize, pvTag, NULL);
+}
+
+bool cb_put_power_event(CB_FCT_ID_T id, INT32 size, void *data,
+			struct cb_power_client *client)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&mt53xx_cb_lock, flags);
+	*client = power_clients[id];
+	if (!power_connected_locked(id, client)) {
+		spin_unlock_irqrestore(&mt53xx_cb_lock, flags);
+		return false;
+	}
+	get_pid(client->pid);
+	spin_unlock_irqrestore(&mt53xx_cb_lock, flags);
+
+	if (cb_put_event(id, size, data, client) == CBR_OK)
+		return true;
+	put_pid(client->pid);
+	return false;
 }
 
 #ifdef CC_MTAL_MULTIPROCESS_CALLBACK
@@ -693,7 +840,9 @@ CB_CALLBACK_EVENT_T *_CB_GetEventNoLock(void)
 			break;
 		}
 
-		if (current->tgid == _arCbId[prLast->rGetCb.eFctId]) {
+		if (current->tgid == _arCbId[prLast->rGetCb.eFctId] &&
+		    (!prLast->power_notify ||
+		     task_tgid(current) == power_clients[prLast->rGetCb.eFctId].pid)) {
 			fgFound = TRUE;
 			break;
 		}
@@ -703,7 +852,9 @@ CB_CALLBACK_EVENT_T *_CB_GetEventNoLock(void)
 		}
 	}
 	if (fgFound && (prLast != NULL)) {
-		DLIST_REMOVE(prLast, &_qCbEvent, rLink);
+		unlink_event_locked(prLast);
+		if (prLast->power_notify)
+			power_clients[prLast->rGetCb.eFctId].state = CB_POWER_DEQUEUED;
 	}
 	if (fgFound) {
 		return prLast;
@@ -826,85 +977,17 @@ void _CB_ClearPendingFctEventEntries(CB_FCT_ID_T eFctId)
 }
 #else
 //-----------------------------------------------------------------------------
-/** Clear specified PID entries in event list
- */
-//-----------------------------------------------------------------------------
-void _CB_ClearPendingEventEntries(void)
-{
-	CB_CALLBACK_EVENT_T *prLast = NULL;
-	unsigned long rState;
-	BOOL fgFound;
-
-	do {
-		fgFound = FALSE;
-
-		spin_lock_irqsave(&mt53xx_cb_lock, rState);
-		DLIST_FOR_EACH(prLast, &_qCbEvent, rLink) {
-			if (!prLast) {
-				break;
-			}
-
-			if (prLast->rGetCb.eFctId >= CB_FCT_NUM) {
-				break;
-			}
-
-			if (current->tgid ==
-			    _arCbId[prLast->rGetCb.eFctId]) {
-				fgFound = TRUE;
-				break;
-			}
-
-			if (prLast->rLink.pt_next == NULL) {
-				break;
-			}
-		}
-		if (fgFound && (prLast != NULL)) {
-			DLIST_REMOVE(prLast, &_qCbEvent, rLink);
-		}
-		spin_unlock_irqrestore(&mt53xx_cb_lock, rState);
-	} while (fgFound);
-}
-
-//-----------------------------------------------------------------------------
 /** Clear entries with specified eFctId and PID in event list
  */
 //-----------------------------------------------------------------------------
 void _CB_ClearPendingFctEventEntries(CB_FCT_ID_T eFctId)
 {
-	CB_CALLBACK_EVENT_T *prLast = NULL;
 	unsigned long rState;
-	BOOL fgFound;
 
-	do {
-		fgFound = FALSE;
-
-		spin_lock_irqsave(&mt53xx_cb_lock, rState);
-		DLIST_FOR_EACH(prLast, &_qCbEvent, rLink) {
-			if (!prLast) {
-				break;
-			}
-
-			if (prLast->rGetCb.eFctId >= CB_FCT_NUM) {
-				break;
-			}
-
-			if (current->tgid ==
-			    _arCbId[prLast->rGetCb.eFctId]) {
-				if (prLast->rGetCb.eFctId == eFctId) {
-					fgFound = TRUE;
-					break;
-				}
-			}
-
-			if (prLast->rLink.pt_next == NULL) {
-				break;
-			}
-		}
-		if (fgFound && (prLast != NULL)) {
-			DLIST_REMOVE(prLast, &_qCbEvent, rLink);
-		}
-		spin_unlock_irqrestore(&mt53xx_cb_lock, rState);
-	} while (fgFound);
+	spin_lock_irqsave(&mt53xx_cb_lock, rState);
+	if (eFctId < CB_FCT_NUM && current->tgid == _arCbId[eFctId])
+		discard_events_locked(eFctId, false);
+	spin_unlock_irqrestore(&mt53xx_cb_lock, rState);
 }
 #endif
 
@@ -920,7 +1003,13 @@ void _CB_ClearCbIdArray(void)
 	spin_lock_irqsave(&mt53xx_cb_lock, rState);
 	for (i = 0; i < CB_FCT_NUM; i++) {
 		if (current->tgid == _arCbId[i]) {
+#ifndef CC_MTAL_MULTIPROCESS_CALLBACK
+			/* Do not let a producer queue between cleanup and slot removal. */
+			discard_events_locked(i, false);
+#endif
 			_arCbId[i] = (pid_t) 0;
+			if (is_power_id(i))
+				set_power_client_locked(i, 0);
 		}
 #ifdef CC_MTAL_MULTIPROCESS_CALLBACK
 		if (current->tgid == _arMultiCbId[i][0]) {

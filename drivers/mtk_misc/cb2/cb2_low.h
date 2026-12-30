@@ -83,6 +83,7 @@
 typedef struct _CB_CALLBACK_EVENT_T
 {
     DLIST_ENTRY_T(_CB_CALLBACK_EVENT_T) rLink;
+    bool power_notify;
     #ifdef CC_MTAL_MULTIPROCESS_CALLBACK
     // This is used for multiple callback reference.
     UINT32              u4BitMask;
@@ -128,6 +129,22 @@ int _CB_GetCbCount(void);
 BOOL _CB_ParsingEventQueue(CB_EVENT_COUNT_T *);
 INT32 _CB_UnRegCbFct(CB_FCT_ID_T eFctId, INT32 i4SubId, pid_t rCbPid);
 INT32 _CB_PutEvent(CB_FCT_ID_T eFctId, INT32 i4TagSize, void *pvTag);
+struct cb_power_client {
+	struct pid *pid;
+	unsigned int generation;
+	enum {
+		CB_POWER_IDLE,
+		CB_POWER_QUEUED,
+		CB_POWER_DEQUEUED,
+	} state;
+};
+extern wait_queue_head_t cb_power_wq;
+bool cb_power_started(void);
+bool cb_put_power_event(CB_FCT_ID_T id, INT32 size, void *data,
+			struct cb_power_client *client);
+void cb_power_ack(CB_FCT_ID_T id);
+bool cb_power_pending(CB_FCT_ID_T id, const struct cb_power_client *client,
+		      bool expire);
 #ifdef CC_MTAL_MULTIPROCESS_CALLBACK
 INT32 _CB_RegMultiCbFct(CB_FCT_ID_T eFctId, INT32 i4SubId, pid_t rCbPid);
 INT32 _CB_UnRegMultiCbFct(CB_FCT_ID_T eFctId, INT32 i4SubId, pid_t rCbPid);
@@ -143,7 +160,9 @@ extern wait_queue_head_t _rWq;
 
 
 
+#ifdef CC_MTAL_MULTIPROCESS_CALLBACK
 void _CB_ClearPendingEventEntries(void);
+#endif
 void _CB_ClearPendingFctEventEntries(CB_FCT_ID_T eFctId);
 void _CB_ClearCbIdArray(void);
 

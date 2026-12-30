@@ -59,7 +59,8 @@
 #include <linux/module.h>
 #include <linux/proc_fs.h>
 #include <linux/notifier.h>
-#include <linux/semaphore.h>
+#include <linux/mutex.h>
+#include <linux/pid.h>
 #include <linux/suspend.h>
 #include <linux/param.h>
 #include <linux/sysrq.h>
@@ -69,57 +70,42 @@
 
 #ifdef CONFIG_NATIVE_CB2
 #define WAIT_CB2_TIMEOUT_SEC (60)
-struct semaphore pdwnc_mutex = __SEMAPHORE_INITIALIZER(pdwnc_mutex, 0);
-void init_pdwnc_queue(void)
-{
-}
+static DEFINE_MUTEX(power_notify_lock);
 
-void wait_pdwnc_queue(void)
+static void notify_power_client(CB_FCT_ID_T id, void *data, INT32 size)
 {
-    int iRet = 0;
-    printk("(yjdbg) wait_pdwnc_queue down -1.\n");
-    iRet = down_timeout(&pdwnc_mutex,(HZ*WAIT_CB2_TIMEOUT_SEC));
-    if(iRet == -ETIME )
-    {
-        printk("(yjdbg) wait_pdwnc_queue_new down -2 [(%d)s timeout occur].\n", (UINT32)WAIT_CB2_TIMEOUT_SEC);
-        printk("(yjdbg) do sysrq(w).\n");
-        handle_sysrq('w');
-    }
-	printk("(yjdbg) wait_pdwnc_queue down -2.\n");
+	struct cb_power_client client;
+	DECLARE_WAITQUEUE(exit_wait, current);
+	long left;
+
+	if (!cb_put_power_event(id, size, data, &client))
+		return;
+
+	/* The TGID can exit without a final cb_release (e.g. inherited fd). */
+	add_wait_queue(&client.pid->wait_pidfd, &exit_wait);
+	left = wait_event_timeout(cb_power_wq, !cb_power_pending(id, &client, false),
+				  HZ * WAIT_CB2_TIMEOUT_SEC);
+	remove_wait_queue(&client.pid->wait_pidfd, &exit_wait);
+	if (!left && cb_power_pending(id, &client, true)) {
+		pr_warn("CB2 power event %d: ACK timeout after %d s\n",
+			id, WAIT_CB2_TIMEOUT_SEC);
+		handle_sysrq('w');
+	}
+	put_pid(client.pid);
 }
 
 void wakeup_pdwnc_queue(void)
 {
+	cb_power_ack(CB2_DRV_PDWNC_POWER_STATE);
 	printk("(yjdbg) wakeup_pdwnc_queue up.\n");
-	up(&pdwnc_mutex);
 }
 
 EXPORT_SYMBOL(wakeup_pdwnc_queue);
 
-//new add
-struct semaphore pdwnc_mutex_new = __SEMAPHORE_INITIALIZER(pdwnc_mutex_new, 0);
-void init_pdwnc_queue_new(void)
-{
-}
-
-void wait_pdwnc_queue_new(void)
-{
-    int iRet = 0;
-    printk("(yjdbg) wait_pdwnc_queue_new down -1.\n");
-    iRet = down_timeout(&pdwnc_mutex_new,(HZ*WAIT_CB2_TIMEOUT_SEC));
-    if(iRet == -ETIME )
-    {
-        printk("(yjdbg) wait_pdwnc_queue_new down -2 [(%d)s timeout occur].\n", (UINT32)WAIT_CB2_TIMEOUT_SEC);
-        printk("(yjdbg) do sysrq(w).\n");
-        handle_sysrq('w');
-    }
-	printk("(yjdbg) wait_pdwnc_queue_new down -2.\n");
-}
-
 void wakeup_pdwnc_queue_new(void)
 {
+	cb_power_ack(CB2_DRV_PDWNC_POWER_STATE2);
 	printk("(yjdbg) wakeup_pdwnc_queue_new up.\n");
-	up(&pdwnc_mutex_new);
 }
 EXPORT_SYMBOL(wakeup_pdwnc_queue_new);
 
@@ -131,13 +117,11 @@ typedef struct
     UINT32 u4Arg3;
     UINT32 u4Arg4;
 } MTPDWNC_POWER_STATE_T;
-extern unsigned int isPowerStateRegistered;
-extern unsigned int is2ndPowerStateRegistered;
 void PDWNC_PowerStateNotify(UINT32 u4PowerState, UINT32 u4Arg1, UINT32 u4Arg2, UINT32 u4Arg3, UINT32 u4Arg4)
 {
     MTPDWNC_POWER_STATE_T t_cb_info;
 
-    if(isPowerStateRegistered == 0)
+    if (!cb_power_started())
     {
         printk(KERN_DEBUG "%s: CB2_DRV_PDWNC_POWER_STATE isn't registered\n", __FUNCTION__);
         return;
@@ -151,14 +135,11 @@ void PDWNC_PowerStateNotify(UINT32 u4PowerState, UINT32 u4Arg1, UINT32 u4Arg2, U
     t_cb_info.u4Arg3         = u4Arg3;
     t_cb_info.u4Arg4         = u4Arg4;
 
-    _CB_PutEvent(CB2_DRV_PDWNC_POWER_STATE, sizeof(MTPDWNC_POWER_STATE_T), &t_cb_info);
-    wait_pdwnc_queue();
-    if(is2ndPowerStateRegistered == 1)
-    {
-	  _CB_PutEvent(CB2_DRV_PDWNC_POWER_STATE2,
-				 sizeof(MTPDWNC_POWER_STATE_T), &t_cb_info);
-	  wait_pdwnc_queue_new();
-    }
+    /* The exported ACKs identify a channel, not a particular request. */
+    mutex_lock(&power_notify_lock);
+    notify_power_client(CB2_DRV_PDWNC_POWER_STATE, &t_cb_info, sizeof(t_cb_info));
+    notify_power_client(CB2_DRV_PDWNC_POWER_STATE2, &t_cb_info, sizeof(t_cb_info));
+    mutex_unlock(&power_notify_lock);
 }
 
 static int mtkcore_pm_notify(struct notifier_block *nb, unsigned long event,
@@ -180,7 +161,6 @@ static struct notifier_block mtkcore_pm_notifier = {
 
 static int __init mt53xx_init_machine(void)
 {
-	init_pdwnc_queue();
 	_CB_Init();
 	register_pm_notifier(&mtkcore_pm_notifier);
     return 0;
