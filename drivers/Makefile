@@ -192,6 +192,7 @@ obj-$(CONFIG_GNSS)		+= gnss/
 
 # Add for Mstar chip
 obj-$(CONFIG_MSTAR_CHIP)        += mstar2/
+obj-$(CONFIG_MSTAR_CHIP)        += mtk_misc/
 obj-$(CONFIG_MSTAR_3RD_PARTY)	+= mstar3party/
 
 ifneq ($(CONFIG_GATOR),)

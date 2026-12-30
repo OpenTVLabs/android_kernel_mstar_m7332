@@ -229,4 +229,8 @@ source "drivers/switch/Kconfig"
 
 source "drivers/mstar2/Kconfig"
 
+if MSTAR_CHIP
+source "drivers/mtk_misc/Kconfig"
+endif
+
 endmenu

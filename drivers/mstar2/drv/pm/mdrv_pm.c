@@ -102,8 +102,6 @@
 #include "mhal_pm.h"
 #include "mdrv_system.h"
 #include "mdrv_gpio.h"
-#include "mhal_gpio_reg.h"
-#include "mhal_gpio.h"
 
 //--------------------------------------------------------------------------------------------------
 //  Forward declaration
@@ -168,7 +166,7 @@ typedef struct
 //--------------------------------------------------------------------------------------------------
 //  Local variable
 //--------------------------------------------------------------------------------------------------
-#define LED_PIN_NUM  PAD_PWM0_PM
+
 //-------------------------------------------------------------------------------------------------
 //  Golbal variable
 //-------------------------------------------------------------------------------------------------
@@ -684,7 +682,6 @@ static void _MDrv_PM_Flush_Config(void)
 
 static PM_Result _MDrv_PM_BringUp(void *fw_buf)
 {
-     int ret=0;
     /* Disable RTPM. */
     MHal_PM_RunTimePM_Disable_PassWord();
 
@@ -704,16 +701,6 @@ static PM_Result _MDrv_PM_BringUp(void *fw_buf)
         BUG_ON(1);
     }
 
-    //add begin
-    /* set led on when poweroff into standby mode
-    */
-    ret=MHal_GPIO_Set_Pin_Status(LED_PIN_NUM,0,1);
-    if(ret<0)
-    {
-         printk(KERN_ERR "poweron led MHal_GPIO_Set_Pin_Status \n");
-    }
-    // end
-    
     /* Copy FW DRAM -> SRAM. */
     if (MHal_PM_CopyBin2Sram(gPM_DramAddr) != E_PM_OK)
     {
