@@ -3125,8 +3125,7 @@ static s32 mstar_mci_probe(struct platform_device *pDev_st)
     if (!pDev_st)
     {
         eMMC_debug(eMMC_DEBUG_LEVEL_ERROR, 1, "eMMC Err: pDev_st is NULL \n");
-        s32_ret = -EINVAL;
-        goto LABEL_END;
+        return -EINVAL;
     }
 
     g_eMMCDrv.u8_PadType = FCIE_eMMC_BYPASS;
@@ -3141,8 +3140,7 @@ static s32 mstar_mci_probe(struct platform_device *pDev_st)
     if (!pMMCHost_st)
     {
         eMMC_debug(eMMC_DEBUG_LEVEL_ERROR, 1, "eMMC Err: mmc_alloc_host fail \n");
-        s32_ret = -ENOMEM;
-        goto LABEL_END;
+        return -ENOMEM;
     }
 
     pMMCHost_st->ops            = &sg_mstar_mci_ops;
@@ -3150,6 +3148,7 @@ static s32 mstar_mci_probe(struct platform_device *pDev_st)
 #ifdef CONFIG_OF
 	np = of_find_matching_node(NULL, mstar_emmc_dt_match);
 	if (np) {
+		of_node_put(np);
 		pr_info("mstar-mci new setup flow\n");
 		u8_dts_config = 1;
 #if LINUX_VERSION_CODE < KERNEL_VERSION(3, 11, 0)
@@ -3160,7 +3159,7 @@ static s32 mstar_mci_probe(struct platform_device *pDev_st)
 			u8_dts_config = 0;
 			eMMC_debug(eMMC_DEBUG_LEVEL_ERROR, 1,"result of mmc parse is %d\n", s32_ret);
 			mmc_free_host(pMMCHost_st);
-			goto LABEL_END;
+			return s32_ret;
 		}
 #endif
 	} else
@@ -3246,8 +3245,10 @@ static s32 mstar_mci_probe(struct platform_device *pDev_st)
     #ifdef CONFIG_MMC_MSTAR_CMDQ
     pMMCHost_st->caps2 |= MMC_CAP2_CQE;
     pMMCHost_st->cqe_private = kzalloc(sizeof(struct mstar_cqe_host), GFP_NOIO);
-    if (!pMMCHost_st->cqe_private)
-        return -ENOMEM;
+    if (!pMMCHost_st->cqe_private) {
+        s32_ret = -ENOMEM;
+        goto LABEL_FREE_HOST;
+    }
 
     pMMCHost_st->cqe_ops = &fcie_cqe_ops;
     #endif
@@ -3259,7 +3260,8 @@ static s32 mstar_mci_probe(struct platform_device *pDev_st)
 
     if (!mci_workqueue) {
         pr_info("mstar_mci: not enough memory to create workqueue\n");
-        return -ENOMEM;
+        s32_ret = -ENOMEM;
+        goto LABEL_FREE_CQE;
     }
 
     #ifdef CONFIG_MMC_MSTAR_NO_WORK_QUEUE
@@ -3271,14 +3273,39 @@ static s32 mstar_mci_probe(struct platform_device *pDev_st)
 	if(u8_dts_config)
 		s32_ret = dma_set_mask_and_coherent(&pDev_st->dev, DMA_BIT_MASK(64));
 
-    mmc_add_host(pMMCHost_st);
-    platform_set_drvdata(pDev_st, pMMCHost_st);
-
+    /* mmc_add_host() starts detection and can issue requests immediately.
+     * Publish only after the request resources and interrupt are ready.
+     */
     pMStarHost_st->lock = &fcie_lock;
 
     #if defined(ENABLE_FCIE_MIU_CHECKSUM) && ENABLE_FCIE_MIU_CHECKSUM
     eMMC_enable_miu_chksum();
     #endif
+
+    #if (defined (ENABLE_UMA) && ENABLE_UMA)
+
+    #ifdef CONFIG_MMC_MSTAR_CMDQ
+    pMStarHost_st->adma_desc_len = sizeof(struct _AdmaDescriptor)*pMMCHost_st->max_segs*CQE_NUM_SLOTS;
+    #else
+    pMStarHost_st->adma_desc_len = sizeof(struct _AdmaDescriptor)*pMMCHost_st->max_segs;
+    #endif
+
+    pMStarHost_st->adma_desc_base = (struct _AdmaDescriptor*)dmam_alloc_coherent(&pDev_st->dev,
+        pMStarHost_st->adma_desc_len,
+        &pMStarHost_st->adma_desc_dma_base,
+        GFP_NOIO);
+
+    if (!pMStarHost_st->adma_desc_base) {
+        s32_ret = -ENOMEM;
+        goto LABEL_DESTROY_WORKQUEUE;
+    }
+
+
+    #else
+    pMStarHost_st->adma_desc_base = (struct _AdmaDescriptor*)gAdmaDesc_st;
+    pMStarHost_st->adma_desc_len = FCIE_ADMA_DESC_COUNT;
+    #endif
+    memset(pMStarHost_st->adma_desc_base, 0, pMStarHost_st->adma_desc_len);
 
     #if defined(ENABLE_eMMC_INTERRUPT_MODE)&&ENABLE_eMMC_INTERRUPT_MODE
 
@@ -3304,59 +3331,63 @@ static s32 mstar_mci_probe(struct platform_device *pDev_st)
     #endif
     if (s32_ret) {
         eMMC_debug(eMMC_DEBUG_LEVEL_ERROR, 1, "eMMC Err: request_irq fail \n");
-        mmc_free_host(pMMCHost_st);
-        goto LABEL_END;
+        goto LABEL_DESTROY_WORKQUEUE;
     }
 
-    #endif
-
-    #if (defined (ENABLE_UMA) && ENABLE_UMA)
-
-    #ifdef CONFIG_MMC_MSTAR_CMDQ
-    pMStarHost_st->adma_desc_len = sizeof(struct _AdmaDescriptor)*pMMCHost_st->max_segs*CQE_NUM_SLOTS;
-    #else
-    pMStarHost_st->adma_desc_len = sizeof(struct _AdmaDescriptor)*pMMCHost_st->max_segs;
-    #endif
-
-    pMStarHost_st->adma_desc_base = (struct _AdmaDescriptor*)dmam_alloc_coherent(&pDev_st->dev,
-        pMStarHost_st->adma_desc_len,
-        &pMStarHost_st->adma_desc_dma_base,
-        GFP_NOIO);
-
-    if (!pMStarHost_st->adma_desc_base)
-        eMMC_die("memory allocate adma_desc_base fail!\n");
-
-
-    #else
-    pMStarHost_st->adma_desc_base = (struct _AdmaDescriptor*)gAdmaDesc_st;
-    pMStarHost_st->adma_desc_len = FCIE_ADMA_DESC_COUNT;
-    #endif
-    memset(pMStarHost_st->adma_desc_base, 0, pMStarHost_st->adma_desc_len);
-
-    #if 1
-    // For getting and showing device attributes from/to user space.
-    s32_ret = sysfs_create_group(&pDev_st->dev.kobj, &mstar_mci_attr_grp);
     #endif
 
     sgp_eMMCThread_st = kthread_create(mstar_mci_Housekeep, NULL, "eMMC_bg_thread");
-    if(IS_ERR(sgp_eMMCThread_st))
-    {
-        eMMC_debug(eMMC_DEBUG_LEVEL_ERROR,1,"eMMC Err: create thread fail \n");
-        return PTR_ERR(sgp_eMMCThread_st);
+    if (IS_ERR(sgp_eMMCThread_st)) {
+        s32_ret = PTR_ERR(sgp_eMMCThread_st);
+        sgp_eMMCThread_st = NULL;
+        eMMC_debug(eMMC_DEBUG_LEVEL_ERROR, 1, "eMMC Err: create thread fail \n");
+        goto LABEL_FREE_IRQ;
     }
-    wake_up_process(sgp_eMMCThread_st);
 
     memset(&emmc_rw_speed, 0, sizeof(struct mstar_rw_speed));
     emmc_rw_speed.int_tm_yday = 0xFFFF;
 
-    LABEL_END:
+    platform_set_drvdata(pDev_st, pMMCHost_st);
+    s32_ret = mmc_add_host(pMMCHost_st);
+    if (s32_ret)
+        goto LABEL_STOP_THREAD;
+
+    /* This group contains optional monitoring attributes only. */
+    s32_ret = sysfs_create_group(&pDev_st->dev.kobj, &mstar_mci_attr_grp);
+    if (s32_ret)
+        dev_warn(&pDev_st->dev, "failed to create eMMC monitor attributes: %d\n",
+                 s32_ret);
+
+    wake_up_process(sgp_eMMCThread_st);
 
     #ifdef CONFIG_MP_MSTAR_STR_OF_ORDER
     of_mstar_str(DRIVER_NAME, &pDev_st->dev, &mstar_mci_pm_ops, &waitfor,
-		&mstar_mci_pm_suspend, &mstar_mci_pm_resume,
-		NULL, NULL);
+        &mstar_mci_pm_suspend, &mstar_mci_pm_resume,
+        NULL, NULL);
     #endif
+    return 0;
 
+LABEL_STOP_THREAD:
+    platform_set_drvdata(pDev_st, NULL);
+    kthread_stop(sgp_eMMCThread_st);
+    sgp_eMMCThread_st = NULL;
+LABEL_FREE_IRQ:
+    #if defined(ENABLE_eMMC_INTERRUPT_MODE) && ENABLE_eMMC_INTERRUPT_MODE
+    #ifdef CONFIG_MMC_MSTAR_NO_WORK_QUEUE
+    devm_free_irq(&pDev_st->dev, pMStarHost_st->irq, pMStarHost_st);
+    #else
+    free_irq(pMStarHost_st->irq, pMStarHost_st);
+    #endif
+    #endif
+LABEL_DESTROY_WORKQUEUE:
+    destroy_workqueue(mci_workqueue);
+    mci_workqueue = NULL;
+LABEL_FREE_CQE:
+    #ifdef CONFIG_MMC_MSTAR_CMDQ
+    kfree(pMMCHost_st->cqe_private);
+LABEL_FREE_HOST:
+    #endif
+    mmc_free_host(pMMCHost_st);
     return s32_ret;
 }
 

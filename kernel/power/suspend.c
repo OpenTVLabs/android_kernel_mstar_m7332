@@ -100,6 +100,15 @@ suspend_state_t mem_sleep_default = PM_SUSPEND_MAX;
 suspend_state_t pm_suspend_target_state;
 EXPORT_SYMBOL_GPL(pm_suspend_target_state);
 
+#ifdef CONFIG_MP_MSTAR_STR_BASE
+/*
+ * Utopia STR clients compare this task with current while device callbacks
+ * run.  Keep it valid only for the device suspend/resume transaction.
+ */
+struct task_struct *str_task;
+EXPORT_SYMBOL(str_task);
+#endif
+
 unsigned int pm_suspend_global_flags;
 EXPORT_SYMBOL_GPL(pm_suspend_global_flags);
 
@@ -670,6 +679,9 @@ int suspend_devices_and_enter(suspend_state_t state)
 	}
 
 	suspend_console();
+#ifdef CONFIG_MP_MSTAR_STR_BASE
+	WRITE_ONCE(str_task, current);
+#endif
 	suspend_test_start();
 	error = dpm_suspend_start(PMSG_SUSPEND);
 	if (error) {
@@ -709,6 +721,9 @@ int suspend_devices_and_enter(suspend_state_t state)
 
  Close:
 	platform_resume_end(state);
+#ifdef CONFIG_MP_MSTAR_STR_BASE
+	WRITE_ONCE(str_task, NULL);
+#endif
 	pm_suspend_target_state = PM_SUSPEND_ON;
 	return error;
 

@@ -1321,7 +1321,7 @@ int MDrv_SW_IIC_ReadByteArrayDirectly(u8 u8BusNum, u8 u8SlaveID, u16 u16size, u8
         break;
 fail:
         IIC_Stop(u8BusNum);
-        bRet = u16size;
+        bRet = -EIO;
     }
 
     if (stop)
@@ -1508,7 +1508,7 @@ HW_IIC_Write_End:
     }
     else
     {
-        if(stop)
+        if (stop || s32RetCountIIC < 0)
             MHal_IIC_Stop(u32BaseReg);
     }
 
@@ -1711,7 +1711,7 @@ HW_IIC_Read_End:
     }
     else
     {
-        if(stop)
+        if (stop || s32RetCountIIC < 0)
             MHal_IIC_Stop(u32BaseReg);
     }
 

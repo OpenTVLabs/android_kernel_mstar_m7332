@@ -319,6 +319,8 @@ static struct ion_heap *__ion_iommu_carveout_heap_create(void)
 	ret = gen_pool_add(carveout_heap->pool, (unsigned long)carveout_heap->base, (size_t)iommu_carveout_size,-1);
 	if(ret != 0){
 		pr_err("\033[31mFunction = %s, Line = %d,ret=x%x \033[m\n", __PRETTY_FUNCTION__, __LINE__,ret);
+		gen_pool_destroy(carveout_heap->pool);
+		kfree(carveout_heap);
 		return ERR_PTR(-ENOMEM);
 	}
 	carveout_heap->heap.ops = &iommu_carveout_heap_ops;

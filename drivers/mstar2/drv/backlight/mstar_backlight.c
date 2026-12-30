@@ -67,6 +67,7 @@ base on linux/drivers/video/backlight/pwm_bl.c
 #include <linux/pwm_backlight.h>
 #include <linux/slab.h>
 #include <linux/gpio.h>
+#include <linux/mstar_ctv_led.h>
 
 #include "mhal_gpio_reg.h"
 #ifdef CONFIG_MSTAR_PWM
@@ -93,6 +94,8 @@ struct pwm_bl_data {
     unsigned int        led_gpio;
     unsigned int        led_gpio_invert;
     bool                enable_led_gpio_ctrl;
+    bool                ctv_led_selected;
+    bool                ctv_led_registered;
 
     unsigned int        vcc_gpio;
     unsigned int        vcc_gpio_invert;
@@ -152,7 +155,7 @@ static int pwm_backlight_update_status(struct backlight_device *bl)
                 gpio_set_value(pb->vcc_gpio, 0);
         }
 
-        if (pb->enable_led_gpio_ctrl) {
+        if (pb->enable_led_gpio_ctrl && !pb->ctv_led_selected) {
             if (pb->led_gpio_invert)
                 gpio_set_value(pb->led_gpio, 1);
             else
@@ -189,6 +192,9 @@ static int pwm_backlight_update_status(struct backlight_device *bl)
         pwm_enable(pb->pwm);
 #endif
     }
+
+    if (pb->ctv_led_selected)
+        mstar_ctv_led_blank(pb->dev, brightness == 0);
 
     if (pb->notify_after)
         pb->notify_after(pb->dev, brightness);
@@ -513,6 +519,8 @@ static int pwm_backlight_probe(struct platform_device *pdev)
 
 #endif
 
+    pb->ctv_led_selected = mstar_ctv_led_selected(node);
+
     memset(&props, 0, sizeof(struct backlight_properties));
     props.type = BACKLIGHT_RAW;
     props.max_brightness = data->max_brightness;
@@ -522,6 +530,19 @@ static int pwm_backlight_probe(struct platform_device *pdev)
         dev_err(&pdev->dev, "failed to register backlight\n");
         ret = PTR_ERR(bl);
         goto err_alloc;
+    }
+
+    if (pb->ctv_led_selected) {
+        /* Reject a platform-data override which aliases the indicator. */
+        if (pb->enable_gpio == pb->led_gpio ||
+            (pb->enable_vcc_gpio_ctrl && pb->vcc_gpio == pb->led_gpio))
+            ret = -EINVAL;
+        else
+            ret = mstar_ctv_led_register(&pdev->dev, pb->led_gpio);
+        if (ret)
+            dev_warn(&pdev->dev, "status LED unavailable: %d\n", ret);
+        else
+            pb->ctv_led_registered = true;
     }
 
     if (data->dft_brightness > data->max_brightness) {
@@ -552,6 +573,8 @@ static int pwm_backlight_remove(struct platform_device *pdev)
     struct pwm_bl_data *pb = bl_get_data(bl);
 
     backlight_device_unregister(bl);
+    if (pb->ctv_led_registered)
+        mstar_ctv_led_unregister(&pdev->dev);
     pwm_config(pb->pwm, 0, pb->period);
     pwm_disable(pb->pwm);
     if (pb->exit)
@@ -591,6 +614,9 @@ static int pwm_backlight_suspend(struct device *dev)
         pb->notify_after(pb->dev, 0);
 #endif
 
+    if (pb->ctv_led_registered)
+        mstar_ctv_led_suspend(dev, true);
+
     return 0;
 }
 
@@ -621,6 +647,9 @@ static int pwm_backlight_resume(struct device *dev)
 #if 0 /* no used before*/
     backlight_update_status(bl);
 #endif
+    if (pb->ctv_led_registered)
+        mstar_ctv_led_suspend(dev, false);
+
     return 0;
 }
 #endif

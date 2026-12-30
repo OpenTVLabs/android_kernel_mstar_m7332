@@ -28,6 +28,9 @@
 #include <linux/mutex.h>
 #include <linux/rcupdate.h>
 #include <linux/timer.h>
+#include <linux/jiffies.h>
+#include <linux/kobject.h>
+#include <linux/sysfs.h>
 #include "input-compat.h"
 #include "linux/cpumask.h"
 
@@ -699,6 +702,179 @@ EXPORT_SYMBOL(release_ir_boost_event);
 
 #endif
 
+#if defined(CONFIG_MSTAR_CHIP) && defined(CONFIG_SYSFS)
+/*
+ * FG95 userspace configures key debounce through
+ * /sys/kernel/input_debounce_key (key,interval in milliseconds).
+ * Keep the policy opt-in, and keep input_dev's ABI unchanged.
+ */
+#define MSTAR_DEBOUNCE_SLOTS 16
+
+struct mstar_key_debounce {
+	unsigned int code;
+	unsigned int interval_ms;
+	u64 last_press;
+	bool seen_press;
+};
+
+static struct mstar_key_debounce mstar_debounce[MSTAR_DEBOUNCE_SLOTS];
+static DEFINE_SPINLOCK(mstar_debounce_lock);
+static bool mstar_debounce_registered;
+
+static ssize_t input_debounce_key_show(struct kobject *kobj,
+				      struct kobj_attribute *attr, char *buf)
+{
+	unsigned long flags;
+	ssize_t len;
+	unsigned int i;
+
+	len = scnprintf(buf, PAGE_SIZE, "#KEY,DEBOUNCE_TIME(ms)\n");
+	spin_lock_irqsave(&mstar_debounce_lock, flags);
+	for (i = 0; i < MSTAR_DEBOUNCE_SLOTS; i++) {
+		if (!mstar_debounce[i].code)
+			continue;
+		len += scnprintf(buf + len, PAGE_SIZE - len, "0x%x,%u\n",
+				 mstar_debounce[i].code,
+				 mstar_debounce[i].interval_ms);
+	}
+	spin_unlock_irqrestore(&mstar_debounce_lock, flags);
+	return len;
+}
+
+static ssize_t input_debounce_key_store(struct kobject *kobj,
+				       struct kobj_attribute *attr,
+				       const char *buf, size_t count)
+{
+	unsigned long flags;
+	unsigned int code, interval;
+	int i, slot = -1, free_slot = -1, ret;
+	char *str, *rest;
+
+	str = kstrndup(buf, count, GFP_KERNEL);
+	if (!str)
+		return -ENOMEM;
+	rest = strchr(str, ',');
+	if (!rest) {
+		ret = -EINVAL;
+		goto out;
+	}
+	*rest++ = '\0';
+	ret = kstrtouint(strim(str), 0, &code);
+	if (ret)
+		goto out;
+	ret = kstrtouint(strim(rest), 0, &interval);
+	if (ret)
+		goto out;
+	if (!code || code > KEY_MAX || interval > INT_MAX) {
+		ret = -EINVAL;
+		goto out;
+	}
+
+	spin_lock_irqsave(&mstar_debounce_lock, flags);
+	for (i = 0; i < MSTAR_DEBOUNCE_SLOTS; i++) {
+		if (mstar_debounce[i].code == code) {
+			slot = i;
+			break;
+		}
+		if (!mstar_debounce[i].code && free_slot < 0)
+			free_slot = i;
+	}
+	if (!interval) {
+		if (slot >= 0)
+			memset(&mstar_debounce[slot], 0,
+			       sizeof(mstar_debounce[slot]));
+	} else {
+		if (slot < 0)
+			slot = free_slot;
+		if (slot < 0) {
+			ret = -ENOSPC;
+			goto unlock;
+		}
+		mstar_debounce[slot] = (struct mstar_key_debounce) {
+			.code = code,
+			.interval_ms = interval,
+		};
+	}
+	ret = 0;
+unlock:
+	spin_unlock_irqrestore(&mstar_debounce_lock, flags);
+out:
+	kfree(str);
+	if (ret)
+		return ret;
+	return count;
+}
+
+static struct kobj_attribute input_debounce_key_attr =
+	__ATTR(input_debounce_key, 0660, input_debounce_key_show,
+	       input_debounce_key_store);
+
+/* Called with dev->event_lock held, before changing dev->key. */
+static bool mstar_debounce_drop(struct input_dev *dev, unsigned int code,
+				int value)
+{
+	unsigned long flags;
+	unsigned int i;
+	bool drop = false;
+	u64 now;
+
+	/* Releases must always reach the input core. */
+	if (!code || (value != 1 && value != 2))
+		return false;
+
+	spin_lock_irqsave(&mstar_debounce_lock, flags);
+	for (i = 0; i < MSTAR_DEBOUNCE_SLOTS; i++) {
+		struct mstar_key_debounce *entry = &mstar_debounce[i];
+
+		if (entry->code != code)
+			continue;
+		if (value == 2) {
+			drop = !test_bit(code, dev->key);
+			break;
+		}
+		if (test_bit(code, dev->key))
+			break;
+		now = get_jiffies_64();
+		if (entry->seen_press &&
+		    time_before64(now, entry->last_press +
+				  msecs_to_jiffies(entry->interval_ms))) {
+			drop = true;
+		} else {
+			entry->seen_press = true;
+			entry->last_press = now;
+		}
+		break;
+	}
+	spin_unlock_irqrestore(&mstar_debounce_lock, flags);
+	return drop;
+}
+
+static void mstar_debounce_init(void)
+{
+	int ret;
+
+	ret = sysfs_create_file(kernel_kobj, &input_debounce_key_attr.attr);
+	if (ret)
+		pr_warn("unable to create input debounce attribute: %d\n", ret);
+	else
+		mstar_debounce_registered = true;
+}
+
+static void mstar_debounce_exit(void)
+{
+	if (mstar_debounce_registered)
+		sysfs_remove_file(kernel_kobj, &input_debounce_key_attr.attr);
+}
+#else
+static inline bool mstar_debounce_drop(struct input_dev *dev,
+				       unsigned int code, int value)
+{
+	return false;
+}
+static inline void mstar_debounce_init(void) { }
+static inline void mstar_debounce_exit(void) { }
+#endif
+
 static int input_get_disposition(struct input_dev *dev,
 			  unsigned int type, unsigned int code, int *pval)
 {
@@ -730,6 +906,8 @@ static int input_get_disposition(struct input_dev *dev,
 				.key_button = code };
 			qos_event_detect(QOS_BIT_CPU, QOS_EVENT_KEY, (void *)&key_info);
 #endif
+			if (mstar_debounce_drop(dev, code, value))
+				break;
 			/* auto-repeat bypasses state updates */
 			if (value == 2) {
 				disposition = INPUT_PASS_TO_HANDLERS;
@@ -3194,6 +3372,7 @@ static int __init input_init(void)
 		goto fail2;
 	}
 
+	mstar_debounce_init();
 	return 0;
 
  fail2:	input_proc_exit();
@@ -3203,6 +3382,7 @@ static int __init input_init(void)
 
 static void __exit input_exit(void)
 {
+	mstar_debounce_exit();
 	input_proc_exit();
 	unregister_chrdev_region(MKDEV(INPUT_MAJOR, 0),
 				 INPUT_MAX_CHAR_DEVICES);

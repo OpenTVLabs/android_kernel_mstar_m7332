@@ -225,6 +225,18 @@ MS_BOOL MDrv_MIU_Slits(MS_U8 u8Blockx, MS_PHY u64SlitsStart, MS_PHY u64SlitsEnd,
     return TRUE;
 }
 
+MS_BOOL MDrv_MIU_Set_ADCDMA_Protect(MS_PHY start_addr)
+{
+    return HAL_MIU_Set_ADCDMA_Protect(start_addr);
+}
+EXPORT_SYMBOL(MDrv_MIU_Set_ADCDMA_Protect);
+
+void MDrv_MIU_Remove_ADCDMA_Protect(void)
+{
+    HAL_MIU_Remove_ADCDMA_Protect();
+}
+EXPORT_SYMBOL(MDrv_MIU_Remove_ADCDMA_Protect);
+
 #ifndef CONFIG_MSTAR_UTOPIA2K_BUILTIN
 ////////////////////////////////////////////////////////////////////////////////
 /// @brief \b Function \b Name: MDrv_MIU_Dram_ReadSize()

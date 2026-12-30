@@ -50,6 +50,21 @@ static int snd_pcm_dev_free(struct snd_device *device);
 static int snd_pcm_dev_register(struct snd_device *device);
 static int snd_pcm_dev_disconnect(struct snd_device *device);
 
+/*
+ * A direction can have a minor before another direction is registered.
+ * Native opens must look it up only after the registration transaction
+ * has either completed or removed all of its minors.
+ */
+struct snd_pcm *snd_pcm_lookup_minor(unsigned int minor, int type)
+{
+	struct snd_pcm *pcm;
+
+	mutex_lock(&register_mutex);
+	pcm = snd_lookup_minor_data(minor, type);
+	mutex_unlock(&register_mutex);
+	return pcm;
+}
+
 static struct snd_pcm *snd_pcm_get(struct snd_card *card, int device)
 {
 	struct snd_pcm *pcm;
@@ -1137,16 +1152,24 @@ static int snd_pcm_dev_register(struct snd_device *device)
 		err = snd_register_device(devtype, pcm->card, pcm->device,
 					  &snd_pcm_f_ops[cidx], pcm,
 					  &pcm->streams[cidx].dev);
-		if (err < 0) {
-			list_del_init(&pcm->list);
-			goto unlock;
-		}
-
-		for (substream = pcm->streams[cidx].substream; substream; substream = substream->next)
-			snd_pcm_timer_init(substream);
+		if (err < 0)
+			goto rollback;
 	}
 
+	/* No timer is exposed until all stream minors have been registered. */
+	for (cidx = 0; cidx < 2; cidx++)
+		for (substream = pcm->streams[cidx].substream; substream; substream = substream->next)
+			snd_pcm_timer_init(substream);
+
 	pcm_call_notify(pcm, n_register);
+	goto unlock;
+
+rollback:
+	while (--cidx >= 0) {
+		if (pcm->streams[cidx].substream)
+			snd_unregister_device(&pcm->streams[cidx].dev);
+	}
+	list_del_init(&pcm->list);
 
  unlock:
 	mutex_unlock(&register_mutex);

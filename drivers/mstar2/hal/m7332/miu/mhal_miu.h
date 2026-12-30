@@ -1210,6 +1210,8 @@ typedef struct
 MS_U32* HAL_MIU_Kernel_GetDefaultClientID_KernelProtect(void);
 MS_BOOL HAL_MIU_Kernel_Protect( MS_U8 u8Blockx, MS_U32 *pu32ProtectId, MS_PHY phyStart, MS_PHY phyEnd, MS_BOOL bSetFlag);
 MS_BOOL HAL_MIU_Kernel_ParseOccupiedResource(void);
+MS_BOOL HAL_MIU_Set_ADCDMA_Protect(MS_PHY start_addr);
+void HAL_MIU_Remove_ADCDMA_Protect(void);
 
 MS_BOOL HAL_MIU_Kernel_GetProtectInfo(MS_U8 u8MiuDev, MIU_PortectInfo *pInfo);
 MS_BOOL HAL_MIU_Save(void);

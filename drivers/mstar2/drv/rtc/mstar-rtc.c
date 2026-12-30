@@ -327,6 +327,22 @@ MODULE_DEVICE_TABLE(of, mstar_rtc_dt_match);
 #endif
 
 
+static int mstar_rtc_configure(struct mstar_rtc_dev *rtc, u32 index,
+                               u32 xtal, u32 freq)
+{
+    /* Reject invalid dividers before narrowing the index or touching MMIO. */
+    if (!freq || freq > xtal || index > U8_MAX)
+        return -EINVAL;
+#ifdef CONFIG_MSTAR_M7332
+    /* The M7332 HAL maps only its two RTC indices. */
+    if (index > 1)
+        return -EINVAL;
+#endif
+    rtc->mstar_rtc_param.u8PmRtcIndex = index;
+    rtc->mstar_rtc_param.u32RtcCtrlWord = xtal / freq;
+    return 0;
+}
+
 #if defined(CONFIG_OF)
 static int mstar_rtc_parse_dt(struct device_node *dn, struct mstar_rtc_dev *mstar_rtc)
 {
@@ -334,19 +350,18 @@ static int mstar_rtc_parse_dt(struct device_node *dn, struct mstar_rtc_dev *msta
     u32 freq = 0;
     u32 xtal = 0;
     u32 rtc_default_cnt = 0;
+    int ret;
 
     if ((of_property_read_u32(dn, "index", &rtc_index) != 0) ||
         (of_property_read_u32(dn, "xtal", &xtal) != 0)       ||
         (of_property_read_u32(dn, "freq", &freq) != 0)) {
         printk(KERN_ERR "Mstar-rtc parse DT error\n");
-        return -1;
+        return -EINVAL;
     }
 
-    if (freq < 0)
-        return -1;
-
-    mstar_rtc->mstar_rtc_param.u8PmRtcIndex = rtc_index;
-    mstar_rtc->mstar_rtc_param.u32RtcCtrlWord = xtal / freq;
+    ret = mstar_rtc_configure(mstar_rtc, rtc_index, xtal, freq);
+    if (ret)
+        return ret;
 
     if (of_property_read_u32(dn, "default_cnt", &rtc_default_cnt) != 0) {
         printk(KERN_NOTICE "mstar-rtc parse dt default_cnt fail, set default to 946684800\n");
@@ -379,9 +394,6 @@ static int __init mstar_rtc_probe(struct platform_device *pdev)
 
     printk(KERN_INFO "mstar-rtc probe\n");
 
-    if (!device_can_wakeup(&pdev->dev))
-        device_init_wakeup(&pdev->dev, 1);
-
     mstar_rtc = devm_kzalloc(&pdev->dev, sizeof(struct mstar_rtc_dev), GFP_KERNEL);
     if (!mstar_rtc) {
         dev_err(&pdev->dev, "unable to allocate memory for mstar-rtc\n");
@@ -391,21 +403,29 @@ static int __init mstar_rtc_probe(struct platform_device *pdev)
 #if defined(CONFIG_OF)
     printk(KERN_INFO "mstar-rtc: DTS\n");
     dn = pdev->dev.of_node;
-    if (dn) {
-        ret = mstar_rtc_parse_dt(dn, mstar_rtc);
-        if (ret < 0) {
-            dev_err(&pdev->dev, "failed to parse RTC device tree\n");
-            return -1;
-        }
+    if (!dn)
+        return -EINVAL;
+
+    ret = mstar_rtc_parse_dt(dn, mstar_rtc);
+    if (ret) {
+        dev_err(&pdev->dev, "failed to parse RTC device tree\n");
+        return ret;
     }
 #else // platform device
     printk(KERN_INFO "mstar-rtc: platform_device\n");
     mstar_pdata = (struct mstar_rtc_plat_data *)pdev->dev.platform_data;
-    mstar_rtc->mstar_rtc_param.u8PmRtcIndex = mstar_pdata->index;
-    // clock freq = xtal / cw
-    mstar_rtc->mstar_rtc_param.u32RtcCtrlWord = mstar_pdata->xtal / mstar_pdata->freq;
+    if (!mstar_pdata)
+        return -EINVAL;
+
+    ret = mstar_rtc_configure(mstar_rtc, mstar_pdata->index,
+                              mstar_pdata->xtal, mstar_pdata->freq);
+    if (ret)
+        return ret;
     mstar_rtc->mstar_rtc_param.u32RtcDefaultAcCounter = mstar_pdata->default_cnt;
 #endif
+
+    if (!device_can_wakeup(&pdev->dev))
+        device_init_wakeup(&pdev->dev, 1);
 
     spin_lock_init(&mstar_rtc->mstar_rtc_lock);
     mutex_init(&mstar_rtc->mutex_lock);

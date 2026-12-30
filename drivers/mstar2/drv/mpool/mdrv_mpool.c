@@ -199,9 +199,8 @@ static long                     _MDrv_MPOOL_Ioctl(struct file *filp, unsigned in
 static long Compat_MDrv_MPOOL_Ioctl(struct file *filp, unsigned int cmd, unsigned long arg);
 #endif
 
-//Add by austin, remove linux page from pfn range
-static inline int mpool_io_remap_range(struct vm_area_struct *vma, unsigned long addr,
-                unsigned long pfn, unsigned long size, pgprot_t prot);
+static unsigned int mpool_map_pages(struct vm_area_struct *vma, unsigned long addr,
+				    unsigned long pfn, unsigned long size, int *stop);
 
 //-------------------------------------------------------------------------------------------------
 // Local Variables
@@ -237,6 +236,39 @@ struct mpool_allowed_range_info {
 	unsigned long allowed_bus_address_end;
 	struct list_head list_node;
 };
+
+/* Bus-address windows midaemon maps on every boot. */
+struct mpool_builtin_range {
+	unsigned long start;
+	unsigned long end;
+};
+
+static const struct mpool_builtin_range mpool_builtin_ranges[] = {
+	{ 0x29800000UL, 0x2ad50000UL },	/* plain RAM: the insertion rule maps nothing here */
+	{ 0x40f00000UL, 0x43010000UL },
+	{ 0x43020000UL, 0x43142000UL },
+	{ 0x43150000UL, 0x4414d000UL },
+	{ 0x44400000UL, 0x45e00000UL },
+};
+
+/* A request must lie inside one allowed window before any page is inserted. */
+static bool mpool_range_source(unsigned long start, unsigned long end)
+{
+	struct mpool_allowed_range_info *range;
+	unsigned int i;
+
+	if (start >= end)
+		return false;
+	for (i = 0; i < ARRAY_SIZE(mpool_builtin_ranges); i++)
+		if (start >= mpool_builtin_ranges[i].start && end <= mpool_builtin_ranges[i].end)
+			return true;
+	list_for_each_entry(range, &mpool_mapping_range_list, list_node)
+		if (start >= range->allowed_bus_address_start &&
+		    end <= range->allowed_bus_address_end)
+			return true;
+	return false;
+}
+
 
 //-------------------------------------------------------------------------------------------------
 //  Debug Functions
@@ -293,29 +325,42 @@ int is_remap_cma_page(unsigned long pfn)
 }
 EXPORT_SYMBOL(is_remap_cma_page);
 
-static inline int mpool_io_remap_range(struct vm_area_struct *vma, unsigned long addr,
-		    unsigned long pfn, unsigned long size, pgprot_t prot)
+/* Factory rule: map a page unless it is plain Linux RAM, and stop at the first error. */
+static unsigned int mpool_map_pages(struct vm_area_struct *vma, unsigned long addr,
+				    unsigned long pfn, unsigned long size, int *stop)
 {
-	unsigned long end = addr + PAGE_ALIGN(size);
+	unsigned int mapped = 0;
 	int err;
+
+	*stop = 0;
+	if (addr >= vma->vm_end)
+		return 0;
+	if (size > vma->vm_end - addr)
+		size = vma->vm_end - addr;
 	vma->vm_flags |= VM_PFNMAP;
 
-	if(is_remap_cma_page(pfn))
-		printk(KERN_EMERG "\033[31m[WRONG_USAGE] cma mapping from 0x%lX to 0x%lX\033[m\n", pfn << PAGE_SHIFT, (pfn << PAGE_SHIFT) + size);
-
-	do {
-		/* pfn_valid(pfn) means the page is in linux memory
-		 * we will also map linux memory to user_space
-		 */
-		if(!pfn_valid(pfn))
-		{
-			err = vm_insert_pfn(vma, addr, pfn);
-			if (err)
-				break;
+	while (size >= PAGE_SIZE) {
+#if defined(CONFIG_ARM)
+		/* A 32-bit PTE would truncate a PFN above 4 GiB and could expose RAM. */
+		if (pfn > (U32_MAX >> PAGE_SHIFT)) {
+			*stop = -ERANGE;
+			break;
 		}
-	} while(pfn++, addr += PAGE_SIZE, addr != end);
+#endif
+		if (!pfn_valid(pfn) || is_remap_cma_page(pfn)) {
+			err = vm_insert_pfn(vma, addr, pfn);
+			if (err) {
+				*stop = err;
+				break;
+			}
+			mapped++;
+		}
+		addr += PAGE_SIZE;
+		pfn++;
+		size -= PAGE_SIZE;
+	}
 
-	return 0;
+	return mapped;
 }
 
 static int _MDrv_MPOOL_Open (struct inode *inode, struct file *filp)
@@ -353,20 +398,18 @@ int _mpool_cpu_page_fault_handler(struct vm_area_struct *vma, struct vm_fault *v
 	struct vm_area_struct *vma = vmf->vma;
 
 	printk(KERN_EMERG "======================================== @@@START@@@ ========================================\n");
-	virt_offset = vmf->fault_real_address - vma->vm_start;                          // fault virt_offset
+	virt_offset = vmf->address - vma->vm_start;                          // fault virt_offset
 	printk(KERN_EMERG "\033[31mFunction = %s, Line = %d, pid is %d, tgid is %d, comm is %s\033[m\n", __PRETTY_FUNCTION__, __LINE__, current->pid, current->tgid, current->comm);
 	printk(KERN_EMERG "\033[31mmapping start bus address is 0x%lX\n\033[m\n", vma->vm_private_data);
 	printk(KERN_EMERG "\033[31mmapping size is 0x%lX\n\033[m\n", (vma->vm_end - vma->vm_start));
 	printk(KERN_EMERG "\033[31mmapping va from 0x%lX to 0x%lX\033[m\n", vma->vm_start, vma->vm_end);
-	printk(KERN_EMERG "\033[31mfault virt_offset is 0x%lX\033[m\n", virt_offset);
+	printk(KERN_EMERG "\033[31mpage-aligned fault virt_offset is 0x%lX\033[m\n", virt_offset);
 	printk(KERN_EMERG "\033[35mvmf->pgoff   (fault_pa, aligned) = 0x%lX\033[m\n", vmf->pgoff << PAGE_SHIFT);
 	printk(KERN_EMERG "\033[31mvmf->address (fault_va, aligned) = 0x%lX\n\033[m\n", vmf->address);
-	printk(KERN_EMERG "\033[31mvmf->fault_real_address (real fault va, not aligned) = 0x%lX\n\033[m\n", vmf->fault_real_address);
 
 	printk(KERN_EMERG "======================================== @@@END@@@ ========================================\n");
 	// vmf->pgoff is fault pa, page aligned
 	// vmf->address is fault va, page aligned
-	// vmf->fault_real_address is real fault va
 	// vma->vm_private_data is mmaping start ba
 #else
 	unsigned long virt_offset = 0;
@@ -411,12 +454,14 @@ static struct vm_operations_struct mpool_vm_ops =
 
 static int _MDrv_MPOOL_MMap(struct file *filp, struct vm_area_struct *vma)
 {
-	unsigned long mapped_ba_start, mmaped_ba_end, allowed_ba_start, allowed_ba_end;
+	unsigned long mapped_ba_start, mmaped_ba_end, map_size;
 	MMAP_FileData *mmapData = filp->private_data;
 	u32 miu0_len = 0x10000000;
 	unsigned long BUS_BASE = 0;
-	struct mpool_allowed_range_info *range_info = NULL, *range_info_next = NULL;
-	bool allowed_mmap = false;
+	bool cow;
+	bool invalid = false;
+	unsigned int pages = 0;
+	int stop = 0;
 
 	mutex_lock(&mpool_iomap_mutex);
 	if(!mmapData->setflag)
@@ -522,42 +567,31 @@ static int _MDrv_MPOOL_MMap(struct file *filp, struct vm_area_struct *vma)
 		vma->vm_ops = &mpool_vm_ops;
 		vma->vm_private_data = (void *)(BUS_BASE + mmapData->mmap_offset);
 
-		mapped_ba_start = (BUS_BASE + mmapData->mmap_offset);
-		mmaped_ba_end = mapped_ba_start + mmapData->mmap_size;
-		list_for_each_entry_safe(range_info, range_info_next, &mpool_mapping_range_list, list_node)
 		{
-			allowed_ba_start = range_info->allowed_bus_address_start;
-			allowed_ba_end = range_info->allowed_bus_address_end;
+			unsigned long long ba = (unsigned long long)BUS_BASE + mmapData->mmap_offset;
+			unsigned long long want = PAGE_ALIGN((unsigned long long)mmapData->mmap_size);
+			unsigned long vma_len = vma->vm_end - vma->vm_start;
 
-			if( (mapped_ba_start == allowed_ba_start) && (mmaped_ba_end == allowed_ba_end) )
-			{
-				allowed_mmap = true;
-				break;
-			}
+			/* A wrapped or sentinel bus address could alias an allowed window. */
+			invalid = ba > U32_MAX || BUS_BASE == ARM_MIU2_BUS_BASE ||
+				  BUS_BASE == ARM_MIU3_BUS_BASE;
+			mapped_ba_start = (unsigned long)ba;
+			/* A zero ioctl size makes the factory loop run to the end of the VMA. */
+			map_size = !mmapData->mmap_size || want > vma_len ? vma_len : (unsigned long)want;
 		}
+		mmaped_ba_end = mapped_ba_start + map_size;
 
-		if(allowed_mmap)
-			printk("\033[35mFunction = %s, Line = %d, [DEBUG_LOG] this is mapping 0x%lX to 0x%lX (do map it)\033[m\n",
-				__PRETTY_FUNCTION__, __LINE__, mapped_ba_start, mmaped_ba_end);
-		else
-		{
-			printk("\033[35mFunction = %s, Line = %d, [DEBUG_LOG] this is mapping 0x%lX to 0x%lX (do not map it)\033[m\n",
-				__PRETTY_FUNCTION__, __LINE__, mapped_ba_start, mmaped_ba_end);
+		/* vm_insert_pfn() would BUG on a private writable mapping. */
+		cow = is_cow_mapping(vma->vm_flags);
+		if (invalid || !mpool_range_source(mapped_ba_start, mmaped_ba_end)) {
 			mutex_unlock(&mpool_iomap_mutex);
 			return -EINVAL;
 		}
-
-		{
-#if defined(CONFIG_ARM) || defined(CONFIG_ARM64)
-			if(mpool_io_remap_range(vma, vma->vm_start,
-				(BUS_BASE + mmapData->mmap_offset) >> PAGE_SHIFT, mmapData->mmap_size,
-				vma->vm_page_prot))
-#endif
-			{
-				mutex_unlock(&mpool_iomap_mutex);
-				return -EAGAIN;
-			}
-		}
+		pages = 0;
+		stop = 0;
+		if (!cow)
+			pages = mpool_map_pages(vma, vma->vm_start, mapped_ba_start >> PAGE_SHIFT,
+						map_size, &stop);
 	}
 	else
 	{
@@ -565,9 +599,6 @@ static int _MDrv_MPOOL_MMap(struct file *filp, struct vm_area_struct *vma)
 		unsigned long u32MIU0_MapSize = 0;
 		unsigned long u32MIU1_MapStart = 0;
 		unsigned long u32MIU1_MapSize = 0;
-
-		printk(KERN_EMERG "\033[35m[WRONG_USAGE] Function = %s, Line = %d, not here\033[m\n", __PRETTY_FUNCTION__, __LINE__);
-		panic("mpool do not go here");
 
 		//calculate map size & start
 		if(mmapData->mpool_base < miu0_len)
@@ -596,38 +627,29 @@ static int _MDrv_MPOOL_MMap(struct file *filp, struct vm_area_struct *vma)
 			u32MIU0_MapStart = 0;
 			u32MIU0_MapSize = 0;
 #if defined(CONFIG_ARM) || defined(CONFIG_ARM64)
-			u32MIU1_MapStart = ARM_MIU1_BUS_BASE;
+			u32MIU1_MapStart=ARM_MIU1_BUS_BASE;
 #endif
 			u32MIU1_MapSize = mmapData->mpool_size;
 		}
 
-		if(u32MIU0_MapSize)
-		{
-			if (mpool_io_remap_range(vma, vma->vm_start+ mmapData->mpool_base,
-				u32MIU0_MapStart >> PAGE_SHIFT, u32MIU0_MapSize,
-				vma->vm_page_prot))
-			{
-				mutex_unlock(&mpool_iomap_mutex);
-				return -EAGAIN;
-			}
-		}
-
-		if(u32MIU1_MapSize)
-		{
+		/* vm_insert_pfn() would BUG on a private writable mapping. */
+		if (!is_cow_mapping(vma->vm_flags)) {
+			if (u32MIU0_MapSize)
+				pages = mpool_map_pages(vma, vma->vm_start + mmapData->mpool_base,
+							u32MIU0_MapStart >> PAGE_SHIFT, u32MIU0_MapSize, &stop);
 #if defined(CONFIG_ARM) || defined(CONFIG_ARM64)
-			if(mpool_io_remap_range(vma, vma->vm_start+u32MIU0_MapSize,
-				ARM_MIU1_BUS_BASE >> PAGE_SHIFT, u32MIU1_MapSize,
-				vma->vm_page_prot))
+			if (!stop && u32MIU1_MapSize)
+				pages += mpool_map_pages(vma, vma->vm_start + u32MIU0_MapSize,
+							 ARM_MIU1_BUS_BASE >> PAGE_SHIFT, u32MIU1_MapSize, &stop);
 #endif
-			{
-				mutex_unlock(&mpool_iomap_mutex);
-				return -EAGAIN;
-			}
 		}
 	}
 
 	mutex_unlock(&mpool_iomap_mutex);
-	return 0;
+	if (stop)
+		pr_err_ratelimited("MPOOL mmap failed: tgid=%d pages=%u stop=%d\n",
+				   current->tgid, pages, stop);
+	return stop;
 }
 
 #if defined(CONFIG_COMPAT)
@@ -885,11 +907,20 @@ static int _MDrv_MPOOL_Ioctl(struct inode *inode, struct file *filp, unsigned in
 			memset(&i, 0, sizeof(DrvMPool_Info_t));
 
 			ret= copy_from_user(&i, (void __user *)arg, sizeof(i));
+			if (ret) {
+				return -EFAULT;
+			}
+			if (((u64)i.u32Addr | i.u32Size | i.u32Interval) >> 32) {
+				return -EINVAL;
+			}
+			/* mmap validates and inserts under this mutex, so SET must not interleave. */
+			mutex_lock(&mpool_iomap_mutex);
 			mmapData->setflag = true;
 			mmapData->mmap_offset = i.u32Addr;
 			mmapData->mmap_size = i.u32Size;
 			mmapData->mmap_interval = i.u32Interval;
 			mmapData->mmap_miusel = i.u8MiuSel;
+			mutex_unlock(&mpool_iomap_mutex);
         }
         break;
 	case MPOOL_IOC_KERNEL_DETECT:

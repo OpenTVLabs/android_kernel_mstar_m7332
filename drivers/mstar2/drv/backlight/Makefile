@@ -16,3 +16,5 @@ EXTRA_CFLAGS      +=  -DRED_LION
 # files
 
 obj-$(CONFIG_MSTAR_SYSFS_BACKLIGHT)        := mstar_backlight.o
+
+obj-$(CONFIG_MSTAR_SYSFS_BACKLIGHT)        += ctv_status_led.o

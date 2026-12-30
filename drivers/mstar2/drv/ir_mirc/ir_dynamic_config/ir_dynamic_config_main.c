@@ -192,35 +192,40 @@ unsigned int get_ir_keycode(unsigned int scancode)
 }
 EXPORT_SYMBOL(get_ir_keycode);
 
+#define IR_CONFIG_MAX_BYTES (256 * 1024)
+
 static void fileread(char *filename, char **data)
 {
-
     struct file *filp;
-    mm_segment_t fs;
-    loff_t size;
+    loff_t pos = 0, size;
     ssize_t ret;
-    filp = filp_open(filename, O_RDONLY, 0644);
+    char *buf;
+
+    *data = NULL;
+    filp = filp_open(filename, O_RDONLY | O_NONBLOCK, 0);
     if (IS_ERR(filp))
-    {
-        DBG_ALL("open %s error...\n", filename);
         return;
-    }
-    fs = get_fs();
-    set_fs(KERNEL_DS);
-    size = filp->f_op->llseek(filp, 0, SEEK_END);
-    *data = (char *)kmalloc(size + 1, GFP_KERNEL);
-    filp->f_op->llseek(filp, 0, SEEK_SET);
-    ret = vfs_read(filp, *data, size, &filp->f_pos);
-    if (ret != size)
-    {
-        DBG_ERR(KERN_WARNING"read %s error!\n", filename);
-        kfree(*data);
-        *data = NULL;
+
+    if (!S_ISREG(file_inode(filp)->i_mode))
         goto out;
+    size = i_size_read(file_inode(filp));
+    if (size <= 0 || size > IR_CONFIG_MAX_BYTES)
+        goto out;
+
+    buf = kmalloc(size + 1, GFP_KERNEL);
+    if (!buf)
+        goto out;
+    while (pos < size) {
+        ret = kernel_read(filp, buf + pos, size - pos, &pos);
+        if (ret <= 0) {
+            kfree(buf);
+            goto out;
+        }
     }
-    (*data)[size] = 0;
+
+    buf[size] = 0;
+    *data = buf;
 out:
-    set_fs(fs);
     filp_close(filp, NULL);
 }
 static int str2ul(const char *str, u32 *val)
@@ -243,10 +248,16 @@ static void parse_all_keymaps(IniSectionNode *root, const char *name, const char
     IniSectionNode *keymap_sec;
     int keymap_size;
     struct key_map_table *table;
-    int i;
-    IR_Profile_t *curr_ir_profile = &ir_profiles[ir_profile_parse_num];
+    int i, count = 0;
+    u32 protocol_num;
+    const char *map_name;
+    struct key_map_list *map;
+    IR_Profile_t profile = { 0 };
+    IR_Profile_t *curr_ir_profile = &profile;
     IniSectionNode *ir_config = get_section(root, value);
-    if(ir_profile_parse_num > 15)return;
+    if (!ir_profiles || !key_map_lists ||
+        ir_profile_parse_num >= ir_profile_num || ir_profile_parse_num >= 16)
+        return;
     if (ir_config == NULL)
     {
         DBG_ERR("no section named %s\n", value);
@@ -270,13 +281,14 @@ static void parse_all_keymaps(IniSectionNode *root, const char *name, const char
         DBG_ERR("no Protocol for %s\n", ir_config->name);
         return;
     }
-    if(str2ul(protocol,&curr_ir_profile->eIRType))
+    if (kstrtou32(protocol, 0, &protocol_num) || !protocol_num ||
+        protocol_num > IR_TYPE_MAX)
     {
         DBG_ERR("Protocol for %s format error.\n", ir_config->name);
         return;
     }
+    curr_ir_profile->eIRType = protocol_num - 1;
     DBG_INFO("Protocol value:0x%02x\n",curr_ir_profile->eIRType);
-    curr_ir_profile->eIRType--;
     /**
      * Parse Header code
      */
@@ -286,7 +298,7 @@ static void parse_all_keymaps(IniSectionNode *root, const char *name, const char
         DBG_ERR("no Header for %s\n", ir_config->name);
         return;
     }
-    if (str2ul(header, &curr_ir_profile->u32HeadCode))
+    if (kstrtou32(header, 0, &curr_ir_profile->u32HeadCode))
     {
         DBG_ERR("header code format err for %s\n", ir_config->name);
         return;
@@ -302,7 +314,7 @@ static void parse_all_keymaps(IniSectionNode *root, const char *name, const char
     }
     else
     {
-        if (str2ul(speed, &curr_ir_profile->u32IRSpeed))
+        if (kstrtou32(speed, 0, &curr_ir_profile->u32IRSpeed))
         {
             DBG_ERR("IR Speed format err for %s\n", ir_config->name);
             return;
@@ -330,56 +342,61 @@ static void parse_all_keymaps(IniSectionNode *root, const char *name, const char
         DBG_ERR("no keys in section %s\n", keymap_name);
         return;
     }
-    table = kmalloc(sizeof(struct key_map_table) * keymap_size, GFP_KERNEL);
-    if (table == NULL)
-    {
-        DBG_ERR(KERN_ERR"OOM!\n");
+    table = kcalloc(keymap_size, sizeof(*table), GFP_KERNEL);
+    if (!table)
         return;
-    }
-    memset(table, 0, sizeof(struct key_map_table) * keymap_size);
-    key_map_lists[ir_profile_parse_num].map.scan = table;
-    for (k = keymap_sec->keys;k != NULL; k = k->next)
-    {
-        for ( i = 0; i < SIZE(IR_KeysList); i++ )
-        {
-            if (!strcmp(k->name, IR_KeysList[i].key))
-            {
-                table->keycode = IR_KeysList[i].value;
 
-                if (str2ul(k->value, &table->scancode))
-                {
-                    DBG_ERR("scan code format err for %s\n", keymap_sec->name);
-                    return;
-                }
-                DBG_ALL("KEY name:%s,KEY val:0x%x,scan code:0x%x\n", k->name, table->keycode, table->scancode);
-                table++;
+    for (k = keymap_sec->keys; k; k = k->next) {
+        u32 keycode, scancode;
+
+        if (!k->name || !k->value)
+            continue;
+        for (i = 0; i < SIZE(IR_KeysList); i++)
+            if (!strcmp(k->name, IR_KeysList[i].key))
                 break;
-            }
+
+        if (i < SIZE(IR_KeysList))
+            keycode = IR_KeysList[i].value;
+        else if (kstrtou32(k->name, 0, &keycode)) {
+            /* Unknown optional vendor keys must not discard the remote. */
+            DBG_INFO("unknown key %s in %s\n", k->name, keymap_name);
+            continue;
         }
-        if(i == SIZE(IR_KeysList))
-        {
-            if(str2ul(k->name,&table->keycode))
-            {
-                DBG_ERR("non-standard key format err for %s\n", k->name);
-                return;
-            }
-            if(str2ul(k->value,&table->scancode))
-            {
-                DBG_ERR("non-standard key's value format err for %s=%s\n", k->name,k->value);
-                return;
-            }
-            DBG_ALL("KEY name:%s,KEY val:0x%x,scan code:0x%x\n", k->name, table->keycode, table->scancode);
-            table++;
+
+        if (!keycode || keycode > KEY_MAX ||
+            kstrtou32(k->value, 0, &scancode)) {
+            DBG_ERR("invalid key mapping %s in %s\n", k->name, keymap_name);
+            continue;
         }
+
+        table[count].keycode = keycode;
+        table[count].scancode = scancode;
+        count++;
     }
-    key_map_lists[ir_profile_parse_num].map.headcode = curr_ir_profile->u32HeadCode;
-    key_map_lists[ir_profile_parse_num].map.size = keymap_size;
-    key_map_lists[ir_profile_parse_num].map.name = kstrdup(keymap_name, GFP_KERNEL);
-    DBG_INFO("register config:%s with Header code 0x%x\n", ir_config->name, curr_ir_profile->u32HeadCode);
-    DBG_INFO("register keymap:%s\n", keymap_name);
-    MIRC_IRCustomer_Add(curr_ir_profile);
-    MIRC_Map_Register(&key_map_lists[ir_profile_parse_num]);
+
+    if (!count)
+        goto free_table;
+    map_name = kstrdup(keymap_name, GFP_KERNEL);
+    if (!map_name)
+        goto free_table;
+
+    map = &key_map_lists[ir_profile_parse_num];
+    ir_profiles[ir_profile_parse_num] = profile;
+    if (MIRC_IRCustomer_Add(&ir_profiles[ir_profile_parse_num])) {
+        kfree(map_name);
+        goto free_table;
+    }
+
+    map->map.scan = table;
+    map->map.headcode = profile.u32HeadCode;
+    map->map.size = count;
+    map->map.name = map_name;
+    MIRC_Map_Register(map);
     ir_profile_parse_num++;
+    return;
+
+free_table:
+    kfree(table);
 }
 
 extern void MIRC_Map_free(void);
@@ -581,6 +598,8 @@ static int getDataIndexPath(char* buf, size_t buf_size)
     char *found = NULL;
 
     tmp_command_line = (char *)kmalloc(strlen(saved_command_line) + 1, GFP_KERNEL);
+    if (!tmp_command_line)
+        return 1;
     saved_command_line_len = strlen(saved_command_line) + 1;
 
     memset(tmp_command_line, 0, saved_command_line_len);
@@ -649,6 +668,7 @@ static void getDataIndexIniFile(char **data,char **data2)
     {
         kfree(*data);
         *data = NULL;
+        set_fs(fs);
         return;
     }
 
@@ -727,8 +747,12 @@ static void getIrConfigIniFile(char **data)
     str = strstr(data_index_buf,"m_pIrConfig_File");
     if (str)
     {
-        *data = (char*)kmalloc(IR_CONFIG_FILE_NAME_BUF_SIZE+1, GFP_KERNEL);
-        memset(*data, 0, IR_CONFIG_FILE_NAME_BUF_SIZE + 1);
+        *data = kzalloc(IR_CONFIG_FILE_NAME_BUF_SIZE + 1, GFP_KERNEL);
+        if (!*data) {
+            set_fs(fs);
+            kfree(data_index_buf);
+            return;
+        }
         char* pTypeStart = strchr(str, '"');
         if(pTypeStart)
         {
@@ -768,12 +792,29 @@ static void getIrConfigIniFile(char **data)
 
 extern int MIRC_support_ir_max_timeout(void);
 
+/* Only use complete named sections/keys from the legacy INI parser. */
+static bool ir_config_tree_valid(IniSectionNode *root)
+{
+    IniSectionNode *section;
+    IniKeyNode *key;
+
+    for (section = root; section; section = section->next) {
+        if (!section->name || !*section->name)
+            return false;
+        for (key = section->keys; key; key = key->next)
+            if (!key->name || !*key->name || !key->value)
+                return false;
+    }
+
+    return root != NULL;
+}
+
 static void load_ir_config_thread(struct work_struct *work)
 {
     while (!load_ir_config_thread_need_stop)
     {
         char *contents = NULL;
-        IniSectionNode *root;
+        IniSectionNode *root = NULL;
         IniSectionNode *kernel_sec;
         IniSectionNode *by_pass_kernel_keymap_sec;//HW decode
 #if defined(CONFIG_MSTAR_PM)
@@ -806,6 +847,10 @@ static void load_ir_config_thread(struct work_struct *work)
             DBG_ERR(KERN_ERR"OOM!\n");
             goto out;
         }
+        if (!ir_config_tree_valid(root)) {
+            DBG_ERR("invalid IR configuration\n");
+            goto out;
+        }
         if (debug > 1)
         {
             dump_ini(root);
@@ -828,6 +873,7 @@ static void load_ir_config_thread(struct work_struct *work)
         if (by_pass_kernel_keymap_profiles == NULL)
         {
             DBG_ERR(KERN_ERR"OOM!\n");
+            goto out;
         }
         foreach_key(root, by_pass_kernel_keymap_sec, parse_by_pass_kernel_keymap_config);
         if (by_pass_kernel_keymap_profiles)
@@ -841,7 +887,7 @@ static void load_ir_config_thread(struct work_struct *work)
             DBG_ERR("no section named Kernel\n");
             goto out;
         }
-        ir_profile_num = get_section_num(kernel_sec);
+        ir_profile_num = min_t(size_t, get_key_num(kernel_sec), 16);
         if (ir_profile_num == 0)
         {
             DBG_ERR("no no keys in section Kernel\n");
@@ -852,11 +898,18 @@ static void load_ir_config_thread(struct work_struct *work)
         if ((key_map_lists == NULL) || (ir_profiles == NULL))
         {
             DBG_ERR(KERN_ERR"OOM!\n");
+            kfree(key_map_lists);
+            key_map_lists = NULL;
+            kfree(ir_profiles);
+            ir_profiles = NULL;
+            goto out;
         }
         foreach_key(root, kernel_sec, parse_all_keymaps);
-        MIRC_IRCustomer_Init();
-        mstar_ir_reinit();
-        MIRC_support_ir_max_timeout();
+        if (ir_profile_parse_num) {
+            MIRC_IRCustomer_Init();
+            mstar_ir_reinit();
+            MIRC_support_ir_max_timeout();
+        }
 #if defined(CONFIG_MSTAR_PM)
         PM51_sec = get_section(root, "PM51");
         if (PM51_sec == NULL)
@@ -874,6 +927,7 @@ static void load_ir_config_thread(struct work_struct *work)
         if (ir_PM51_profiles == NULL)
         {
             DBG_ERR(KERN_ERR"OOM!\n");
+            goto out;
         }
         foreach_key(root, PM51_sec, parse_PM51_all_keymaps);
         MDrv_PM_Set_IRCfg(ir_PM51_cfg_data, sizeof(ir_PM51_cfg_data));

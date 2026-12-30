@@ -965,27 +965,21 @@ static int mstar_i2c_xfer_msg(struct i2c_adapter *adap, struct i2c_msg *msg, int
     u8 *pu8Buf = msg->buf;
     u16 u16BufLen = msg->len;
 
-    msg->addr = msg->addr << 1;
+    u8 slave = msg->addr << 1;
 
     dev_dbg(&i2c_dev->pdev->dev, "I2C message to: 0x%04x, len: %d,flags: 0x%04x, stop: %d\n",
             msg->addr, msg->len, msg->flags, stop);
-
-    if (msg->len == 0)
-    {
-        dev_dbg(&i2c_dev->pdev->dev, "I2C message size is 0\n");
-        return -EINVAL;
-    }
 
     if (msg->flags & I2C_M_RD)
     {
         /* send read message */
         if (i2c_dev->I2cAttr.iic_mode == MSTAR_SWIIC)
         {
-            ret = MDrv_SW_IIC_ReadByteArrayDirectly(i2c_dev->I2cAttr.bus_index, msg->addr, u16BufLen, pu8Buf, stop);
+            ret = MDrv_SW_IIC_ReadByteArrayDirectly(i2c_dev->I2cAttr.bus_index, slave, u16BufLen, pu8Buf, stop);
         }
         else
         {
-            ret = MDrv_HW_IIC_ReadByteArrayDirectly(i2c_dev->I2cAttr.hw_port, msg->addr, u16BufLen, pu8Buf, stop);
+            ret = MDrv_HW_IIC_ReadByteArrayDirectly(i2c_dev->I2cAttr.hw_port, slave, u16BufLen, pu8Buf, stop);
         }
         /* stop at every memssage */
         IIC_DBG(printk("swi2c recieved %u bytes from slave %u\n", ret, (u32)msg->addr));
@@ -996,24 +990,49 @@ static int mstar_i2c_xfer_msg(struct i2c_adapter *adap, struct i2c_msg *msg, int
         //TODO: setup mutex or embedded into MDrv
         if (i2c_dev->I2cAttr.iic_mode == MSTAR_SWIIC)
         {
-            ret = MDrv_SW_IIC_WriteByteArrayDirectly(i2c_dev->I2cAttr.bus_index, msg->addr, u16BufLen, pu8Buf, stop);
+            ret = MDrv_SW_IIC_WriteByteArrayDirectly(i2c_dev->I2cAttr.bus_index, slave, u16BufLen, pu8Buf, stop);
         }
         else
         {
-            ret = MDrv_HW_IIC_WriteByteArrayDirectly(i2c_dev->I2cAttr.hw_port, msg->addr, u16BufLen, pu8Buf, stop);
+            ret = MDrv_HW_IIC_WriteByteArrayDirectly(i2c_dev->I2cAttr.hw_port, slave, u16BufLen, pu8Buf, stop);
         }
         IIC_DBG(printk("swi2c sent %u bytes to slave %u\n", ret, (u32)msg->addr));
     }
 
-    return ret;
+    /*
+     * The hardware helpers use legacy negative phase codes, not Linux
+     * errno: -2/-4 can mean failed address or data transfer. The HAL's
+     * boolean result conflates NACK and timeout, so do not invent a
+     * more specific errno. Preserve exported helper returns for vendor
+     * callers and normalize only at the Linux adapter boundary.
+     * The software helpers' -ENOENT means unavailable bus configuration.
+     */
+    if (ret < 0) {
+        if (i2c_dev->I2cAttr.iic_mode == MSTAR_SWIIC && ret == -ENOENT)
+            return -ENODEV;
+        return -EIO;
+    }
+    return ret == msg->len ? 0 : -EIO;
 }
 
 
 static int mstar_i2c_xfer(struct i2c_adapter *adap, struct i2c_msg msgs[], int num)
 {
     struct mstar_i2c_dev *i2c_dev = i2c_get_adapdata(adap);
-    int ret = -1;
+    int ret = 0;
     int i;
+
+    /* Validate the whole vector before issuing a repeated-start sequence.
+     * The backend accepts only nonempty, seven-bit read/write messages.
+     * Never mutate the caller's address (it may be reused or retried).
+     */
+    for (i = 0; i < num; i++) {
+        if (msgs[i].addr > 0x7f ||
+            (msgs[i].flags & ~(I2C_M_RD | I2C_M_DMA_SAFE)))
+            return -EOPNOTSUPP;
+        if (!msgs[i].len || !msgs[i].buf)
+            return -EINVAL;
+    }
 
     if (i2c_dev->I2cAttr.iic_mode == MSTAR_HWIIC)
         HWIIC_MUTEX_LOCK(i2c_dev->I2cAttr.hw_port);
@@ -1043,7 +1062,7 @@ static int mstar_i2c_xfer(struct i2c_adapter *adap, struct i2c_msg msgs[], int n
         UNLOCK_HW_SEM();
     }
 
-    return (ret > 0)? i : ret;
+    return ret < 0 ? ret : num;
 }
 
 static u32 mstar_i2c_func(struct i2c_adapter *adap)
@@ -1173,6 +1192,33 @@ static void mstar_hwi2c_init(struct mstar_i2c_dev *i2c_dev)
 	MDrv_HW_IIC_Init(&bus_cfg, i2c_dev->I2cAttr.bus_index);
 }
 
+/* Validate original-width values before taking a GPIO or touching the HAL. */
+static int mstar_i2c_validate_attr(u32 mode, u32 bus, u32 sda, u32 scl,
+                                  u32 port, u32 mux, u32 delay, u32 speed,
+                                  u32 retries)
+{
+    U8 port_index;
+
+    if ((mode != MSTAR_SWIIC && mode != MSTAR_HWIIC) ||
+        bus > U8_MAX || sda > U16_MAX || scl > U16_MAX ||
+        port > U8_MAX || mux > U16_MAX || delay > U16_MAX ||
+        !speed || speed > U16_MAX || retries > U16_MAX)
+        return -EINVAL;
+
+    if (mode == MSTAR_SWIIC) {
+        if (bus >= IIC_BUS_MAX || !delay || !retries ||
+            sda == scl || !gpio_is_valid(sda) || !gpio_is_valid(scl))
+            return -EINVAL;
+    } else {
+        /* Pure HAL lookup: reject contradictory port and mux indexes. */
+        if (port >= HWI2C_PORTS ||
+            !MHal_HWI2C_GetPortIdxByPort((HAL_HWI2C_PORT)mux, &port_index) ||
+            port_index != port)
+            return -EINVAL;
+    }
+    return 0;
+}
+
 static int mstar_swi2c_parse_dt(struct device_node *dn, struct mstar_i2c_dev *i2c_dev)
 {
     u32 iic_mode = 0;
@@ -1205,11 +1251,12 @@ static int mstar_swi2c_parse_dt(struct device_node *dn, struct mstar_i2c_dev *i2
     /*
     (2)	Judge Soft-Ware IIC GPIO pin status
     */
-    if (iic_mode == MSTAR_SWIIC && (!gpio_is_valid(sda_pad) || !gpio_is_valid(scl_pad)))
-	{
-        printk(KERN_ERR "%s: invalid GPIO pins, sda=%d/scl=%d\n",__FUNCTION__, sda_pad, scl_pad);
-		return -ENODEV;
-	}
+    if (mstar_i2c_validate_attr(iic_mode, bus_index, sda_pad, scl_pad,
+                                hw_port, pad_mux, def_delay, speed_khz,
+                                retries)) {
+        pr_err("%s: invalid bus configuration\n", __func__);
+        return -EINVAL;
+    }
 
 	IIC_PRINT("[SWI2C]index: %u, retries: %u, sda:%u, scl:%u, speed_khz:%u def_delay:%u\n",
 				bus_index, retries, sda_pad, scl_pad, speed_khz, def_delay);
@@ -1239,11 +1286,9 @@ static int mstar_iic_drv_resume(struct platform_device *dev)
     return 0;
 }
 
-static u8 first_probe = 0;
-
 static int mstar_iic_drv_probe(struct platform_device *pdev)
 {
-	int retval = 0, i = 0;
+	int retval = 0;
 	struct mstar_i2c_dev *i2c_dev;
 	struct i2c_adapter *adap;
 	struct device_node *dn;
@@ -1259,35 +1304,26 @@ static int mstar_iic_drv_probe(struct platform_device *pdev)
 		goto err_init_swi2c;
 	}
 
-	/* parse OF i2c info */
-    #if defined (CONFIG_OF)
+	/* OF describes the factory boards; non-OF needs actual platform data. */
 	dn = pdev->dev.of_node;
-	if (dn)
-	{
+	if (IS_ENABLED(CONFIG_OF) && dn) {
 		retval = mstar_swi2c_parse_dt(dn, i2c_dev);
-		if (retval < 0)
-		{
-			IIC_PRINT("[ki2c] unable to parse device tree\n");
+		if (retval)
 			goto err_init_swi2c;
-		}
-	}
-    #else
-    struct mstar_i2c_attr *data = dev_get_platdata(&pdev->dev);
-            if (!data){
-                dev_err(&pdev->dev, "could not get resource\n");
-                return -EINVAL;
-            }
+	} else {
+		const struct mstar_i2c_attr *data = dev_get_platdata(&pdev->dev);
 
-            i2c_dev->I2cAttr.iic_mode = data->iic_mode;
-            i2c_dev->I2cAttr.sda_pad = data->sda_pad;
-            i2c_dev->I2cAttr.scl_pad = data->scl_pad;
-            i2c_dev->I2cAttr.hw_port = data->hw_port;
-            i2c_dev->I2cAttr.pad_mux = data->pad_mux;
-            i2c_dev->I2cAttr.def_delay = data->def_delay;
-            i2c_dev->I2cAttr.speed_khz = data->speed_khz;
-            i2c_dev->I2cAttr.retries = data->retries;
-            i2c_dev->I2cAttr.bus_index = data->bus_index;
-#endif
+		if (!data) {
+			dev_err(&pdev->dev, "missing I2C platform data\n");
+			return -EINVAL;
+		}
+		retval = mstar_i2c_validate_attr(data->iic_mode, data->bus_index,
+			data->sda_pad, data->scl_pad, data->hw_port, data->pad_mux,
+			data->def_delay, data->speed_khz, data->retries);
+		if (retval)
+			goto err_init_swi2c;
+		i2c_dev->I2cAttr = *data;
+	}
 
     if (i2c_dev->I2cAttr.iic_mode)
     {
@@ -1369,17 +1405,11 @@ static int mstar_iic_drv_probe(struct platform_device *pdev)
 	/* all set, now init the ioctl interface */
 	mod_iic_init();
 
-	if (first_probe == 0)
-	{
-		first_probe = 1;
-		for(i=0;i<HWI2C_PORTS;i++)
-			HWIIC_MUTEX_CREATE(i);
-	}
 	return 0;
 
 err_gpio:
-	gpio_free(i2c_dev->I2cAttr.scl_pad);
-	gpio_free(i2c_dev->I2cAttr.sda_pad);
+	/* devres releases only the GPIOs successfully requested by this probe. */
+	platform_set_drvdata(pdev, NULL);
 err_init_swi2c:
 	return retval;
 }
@@ -1429,7 +1459,12 @@ static struct platform_driver Mstar_iic_driver = {
 static int __init mstar_iic_drv_init_module(void)
 {
     int retval=0;
+    int i;
+
     printk("[kswi2c] %s\n",__FUNCTION__);
+    /* An adapter can transfer during i2c_add_adapter() client probing. */
+    for (i = 0; i < HWI2C_PORTS; i++)
+        HWIIC_MUTEX_CREATE(i);
     retval = platform_driver_register(&Mstar_iic_driver);
     return retval;
 }

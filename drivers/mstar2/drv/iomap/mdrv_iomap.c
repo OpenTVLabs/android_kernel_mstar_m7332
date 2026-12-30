@@ -224,117 +224,143 @@ static int _MDrv_MIOMAP_Release(struct inode *inode, struct file *filp)
     return 0;
 }
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4,19,0)
-static vm_fault_t _miomap_cpu_page_fault_handler(struct vm_fault *vmf)
-#else
-int _miomap_cpu_page_fault_handler(struct vm_area_struct *vma, struct vm_fault *vmf)
-#endif
+#if defined(CONFIG_ARM) && defined(CONFIG_MSTAR_M7332) && \
+	defined(CONFIG_MSTAR_IOMAP) && !defined(MODULE)
+#define FG95_MIOMAP_WHITELIST
+
+static vm_fault_t fg95_miomap_fault(struct vm_fault *vmf)
 {
-	// 1 Bank -> 512Bytes
-	// 1 Page -> 8 Banks
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4,19,0)
-	unsigned long bank_base = 0;
-	unsigned long phys_offset, virt_offset = 0;
 	struct vm_area_struct *vma = vmf->vma;
+	const MMIO_FileData *window = vma->vm_private_data;
+	unsigned long first = window->miomap_base >> PAGE_SHIFT;
+	unsigned long pfn = vmf->pgoff;
+	unsigned long phys = pfn << PAGE_SHIFT;
+	unsigned long addr = vmf->address;
+	bool write = vmf->flags & (FAULT_FLAG_WRITE | FAULT_FLAG_MKWRITE);
+	int ret;
 
-	printk(KERN_EMERG "======================================== @@START@@ ========================================\n");
-	printk(KERN_EMERG "\033[31mFunction = %s, Line = %d, pid is %d, tgid is %d, comm is %s\033[m\n", __PRETTY_FUNCTION__, __LINE__, current->pid, current->tgid, current->comm);
-	printk(KERN_EMERG "\033[35mvmf->pgoff   (fault_phys_address) = 0x%lX\033[m\n", vmf->pgoff << PAGE_SHIFT);
-	printk(KERN_EMERG "\033[31mvmf->address (fault_virt_address) = 0x%lX\n\033[m\n", vmf->address);
-	printk(KERN_EMERG "\033[31mvmf->fault_real_address (fault_virt_address) = 0x%lX\n\033[m\n", vmf->fault_real_address);
+	/* A split advances vm_pgoff, not the original physical window. */
+	if (!PAGE_ALIGNED(addr) || addr < vma->vm_start || addr >= vma->vm_end ||
+	    vma->vm_pgoff < first || pfn < vma->vm_pgoff ||
+	    pfn - first >= (window->miomap_size >> PAGE_SHIFT) ||
+	    pfn - vma->vm_pgoff != (addr - vma->vm_start) >> PAGE_SHIFT)
+		goto deny;
 
-	if ((unsigned long)vma->vm_private_data == 0x1F000000)
-	{
-		printk(KERN_EMERG "\033[31mPM Bank, size 0x%lX\033[m\n", vma->vm_end - vma->vm_start);
-		bank_base = 0;
-	}
-	else if ((unsigned long)vma->vm_private_data == 0x1F200000)
-	{
-		printk(KERN_EMERG "\033[31mNon_PM Bank, size 0x%lX\033[m\n", vma->vm_end - vma->vm_start);
-		bank_base = 0x1000;
-	}
-	else if ((unsigned long)vma->vm_private_data == 0x1F600000)
-	{
-		printk(KERN_EMERG "\033[31mEXT_RIU Bank, size 0x%lX\033[m\n", vma->vm_end - vma->vm_start);
-		bank_base = 0x3000;
-	}
+	if (window->miomap_base != 0x1f000000 ||
+	    (phys != 0x1f004000 && (phys != 0x1f003000 || write)) ||
+	    (write && !(vma->vm_flags & VM_WRITE)))
+		goto deny;
 
-	phys_offset = (vmf->pgoff << PAGE_SHIFT) - (unsigned long)vma->vm_private_data;	// fault phys_offset
-	virt_offset = vmf->fault_real_address - vma->vm_start;							// fault virt_offset
-	printk(KERN_EMERG "\033[31mphys_offset is 0x%lX\033[m\n", phys_offset);
-	printk(KERN_EMERG "\033[31mvirt_offset is 0x%lX\033[m\n", virt_offset);
-	printk(KERN_EMERG "\033[31mbank_base is 0x%lX\033[m\n", bank_base);
-	printk(KERN_EMERG "\033[31mbank is 0x%lX\033[m\n", (virt_offset/2) >> 8);
-	printk(KERN_EMERG "\033[31mreal bank is 0x%lX\033[m\n", bank_base + ((virt_offset/2) >> 8));
-	printk(KERN_EMERG "\033[31m8_bit reg is 0x%lX\033[m\n", virt_offset/2 & 0xFF);
-	printk(KERN_EMERG "======================================== @@END@@ ========================================\n");
-#else
-	void __user *address = vmf->virtual_address;
-	printk(KERN_EMERG "\033[31mFunction = %s, Line = %d, vmf->virtual_address = %lX\n\033[m\n", __PRETTY_FUNCTION__, __LINE__, (unsigned long)address);
-#endif
+	if (vmf->flags & FAULT_FLAG_MKWRITE)
+		return 0;
+
+	/* pfn_mkwrite gives us clean, read-only ARM PTEs. Only eFuse may
+	 * become dirty, so mprotect cannot promote the ID page to writable.
+	 */
+	ret = vm_insert_pfn(vma, addr, pfn);
+	if (ret == -ENOMEM)
+		return VM_FAULT_OOM;
+	if (ret == -EBUSY)
+		return VM_FAULT_NOPAGE;
+	if (ret)
+		goto deny;
+
+	return VM_FAULT_NOPAGE;
+
+deny:
 	return VM_FAULT_SIGBUS;
 }
 
-static struct vm_operations_struct miomap_vm_ops =
-{
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(2,6,26)
-	.fault = _miomap_cpu_page_fault_handler
-#else
-	.nopfn = _miomap_cpu_page_fault_handler
-#endif
+static const struct vm_operations_struct fg95_miomap_vm_ops = {
+	.fault = fg95_miomap_fault,
+	.pfn_mkwrite = fg95_miomap_fault,
 };
+
+static int fg95_miomap_map(struct vm_area_struct *vma,
+			   const MMIO_FileData *request)
+{
+	static const MMIO_FileData windows[] = {
+		{ 0x14000000, 0x01000000 },
+		{ 0x1f000000, 0x00400000 },
+		{ 0x1f200000, 0x00200000 },
+		{ 0x1f600000, 0x00200000 },
+	};
+	unsigned int i;
+
+	/* MAP_SHARED on a read-only fd retains VM_MAYSHARE, not VM_SHARED. */
+	if (!(vma->vm_flags & VM_MAYSHARE) || (vma->vm_flags & VM_MIXEDMAP) ||
+	    (vma->vm_flags & (VM_SHARED | VM_MAYWRITE)) == VM_MAYWRITE)
+		return -EINVAL;
+
+	for (i = 0; i < ARRAY_SIZE(windows); i++) {
+		if (request->miomap_base != windows[i].miomap_base ||
+		    request->miomap_size != windows[i].miomap_size)
+			continue;
+
+		vma->vm_private_data = (void *)&windows[i];
+		vma->vm_ops = &fg95_miomap_vm_ops;
+		vma->vm_flags |= VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP;
+		return 0;
+	}
+	return -EINVAL;
+}
+
+#endif
 
 static int _MDrv_MIOMAP_MMap(struct file *filp, struct vm_area_struct *vma)
 {
-	MMIO_FileData *mmioData = filp->private_data ;
+	MMIO_FileData *mmioData = filp->private_data;
+	MMIO_FileData request;
+	unsigned long len;
+	int ret;
 
 	mutex_lock(&mpool_iomap_mutex);
-	vma->vm_pgoff = mmioData->miomap_base >> PAGE_SHIFT;
-	vma->vm_private_data = (void *)mmioData->miomap_base;
-	//printk(KERN_EMERG "\033[31mvma->vm_pgoff is 0x%lX\033[m\n", vma->vm_pgoff << PAGE_SHIFT);
-	//printk(KERN_EMERG "\033[35mvma->vm_start is 0x%lX\033[m\n", vma->vm_start);
-	//printk(KERN_EMERG "\033[35mvma->vm_end is 0x%lX\033[m\n", vma->vm_end);
-	//dump_stack();
 
-#if 0
-	/* we allow only PM & Non-PM (IO_PHYS ~ IO_PHYS + IO_SIZE) / EXT_RIU (IO_XC_EXT_PHYS ~ IO_XC_EXT_PHYS + IO_XC_EXT_SIZE) */
-	if (((mmioData->miomap_base < IO_PHYS) || (mmioData->miomap_base + mmioData->miomap_size > IO_PHYS + IO_SIZE))
-#ifdef CONFIG_MP_PLATFORM_XC_EXT_MAPPING
-		&& ((mmioData->miomap_base < IO_XC_EXT_PHYS) || (mmioData->miomap_base + mmioData->miomap_size > IO_XC_EXT_PHYS + IO_XC_EXT_SIZE))
-#endif
-		) {
-		printk(KERN_EMERG "\033[31mwe allow only PM & Non-PM (IO_PHYS ~ IO_PHYS + IO_SIZE) / EXT_RIU (IO_XC_EXT_PHYS ~ IO_XC_EXT_PHYS + IO_XC_EXT_SIZE)\033[m\n");
-		mutex_unlock(&mpool_iomap_mutex);
-		return -EFAULT;
-	}
-#endif
+	request.miomap_base = READ_ONCE(mmioData->miomap_base);
+	request.miomap_size = READ_ONCE(mmioData->miomap_size);
+	len = vma->vm_end - vma->vm_start;
+	vma->vm_pgoff = request.miomap_base >> PAGE_SHIFT;
 
-	if (mmioData->miomap_base >= ARM_MIU0_BUS_BASE) {
-		printk(KERN_EMERG "\033[31mmiomap_base 0x%lX over 0x%lX\033[m\n", mmioData->miomap_base, ARM_MIU0_BUS_BASE);
-		mutex_unlock(&mpool_iomap_mutex);
-		return -EFAULT;
+	/*
+	 * Заводская проверка: pfn_valid для первой страницы и для страницы
+	 * сразу за регионом. pfn_valid != 0 означает "это RAM" -> отказ.
+	 * Проходят только не-RAM MMIO-диапазоны.
+	 */
+	if (pfn_valid(request.miomap_base >> PAGE_SHIFT) ||
+	    pfn_valid((request.miomap_base + request.miomap_size) >> PAGE_SHIFT)) {
+		ret = -EFAULT;
+		goto out;
 	}
 
-	if(vma->vm_end-vma->vm_start != PAGE_ALIGN(mmioData->miomap_size))
-	{
+	if (len != PAGE_ALIGN(request.miomap_size)) {
+#ifndef FG95_MIOMAP_WHITELIST
 		printk(KERN_EMERG "_MDrv_MIOMAP_MMap invalid argument, request io length is 0x%08lx, current io length is 0x%08tx\n--pgoff 0x%08lx, tid%d, pid%d\n",
-			vma->vm_end-vma->vm_start , (size_t)mmioData->miomap_size, vma->vm_pgoff, current->tgid, current->pid);
-		panic("It's not really a kernel bug. I panic here for purpose to notify you that user mode app has bug!");
-		mutex_unlock(&mpool_iomap_mutex);
-		return -EINVAL;
+			len,
+			(size_t)request.miomap_size,
+			vma->vm_pgoff,
+			current->tgid, current->pid);
+#endif
+		ret = -EINVAL;
+		goto out;
 	}
 
-	vma->vm_flags &= (~(VM_EXEC|VM_MAYEXEC));
+	vma->vm_flags &= ~(VM_EXEC | VM_MAYEXEC);
+
+	/*
+	 * Заводская маска: vm_get_page_prot(flags) & ~0x3C — на ARM32 это
+	 * очищает cache/buffer-биты. На других архитектурах — pgprot_noncached.
+	 */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4,9,32)
 	pgprot_val(vma->vm_page_prot) = pgprot_val(vm_get_page_prot(vma->vm_flags));
 #else
 	pgprot_val(vma->vm_page_prot) = vm_get_page_prot(vma->vm_flags);
 #endif
-	/* set page to no cache */
-#if defined(CONFIG_MIPS)
+#if defined(CONFIG_ARM)
+	pgprot_val(vma->vm_page_prot) &= ~(unsigned long)0x3C;
+#elif defined(CONFIG_MIPS)
 	pgprot_val(vma->vm_page_prot) &= ~_CACHE_MASK;
 	pgprot_val(vma->vm_page_prot) |= _CACHE_UNCACHED;
-#elif defined(CONFIG_ARM) || defined(CONFIG_ARM64)
+#elif defined(CONFIG_ARM64)
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4,9,32)
 	pgprot_val(vma->vm_page_prot) = pgprot_val(pgprot_noncached(vma->vm_page_prot));
 #else
@@ -342,35 +368,23 @@ static int _MDrv_MIOMAP_MMap(struct file *filp, struct vm_area_struct *vma)
 #endif
 #endif
 
-	vma->vm_ops = &miomap_vm_ops;
-
-#if 0
-	if(io_remap_pfn_range(vma, vma->vm_start,
-		mmioData->miomap_base >> PAGE_SHIFT, mmioData->miomap_size,
-		vma->vm_page_prot))
-	{
-		mutex_unlock(&mpool_iomap_mutex);
-		return -EAGAIN;
-	}
+#ifdef FG95_MIOMAP_WHITELIST
+	ret = fg95_miomap_map(vma, &request);
 #else
-#if 1
-	unsigned long vaddr;
-	unsigned long pfn;
-
-	if(mmioData->miomap_base == 0x1F000000)
-	{
-		vaddr = vma->vm_start + (0x2000 << 1);
-		pfn = (mmioData->miomap_base + (0x2000 << 1)) >> PAGE_SHIFT;
-		//printk(KERN_EMERG "\033[35mPatch_1: Only PM Bank (efuse): 0x20 ~ 0x28\033[m\n");
-		//printk(KERN_EMERG "\033[35mremap from 0x%lX to 0x%lX\033[m\n", vaddr, vaddr + PAGE_SIZE);
-		remap_pfn_range(vma, vaddr, pfn, PAGE_SIZE, vma->vm_page_prot);
-	}
-#endif
+	/*
+	 * Заводской remap: весь запрошенный диапазон.
+	 * vma->vm_ops не выставляется — fault handler отсутствует.
+	 */
+	ret = remap_pfn_range(vma, vma->vm_start,
+	                      request.miomap_base >> PAGE_SHIFT,
+	                      request.miomap_size,
+	                      vma->vm_page_prot);
+	ret = ret ? -EAGAIN : 0;
 #endif
 
+out:
 	mutex_unlock(&mpool_iomap_mutex);
-
-	return 0;
+	return ret;
 }
 
 #if defined(CONFIG_COMPAT)
@@ -606,8 +620,18 @@ static int _MDrv_MIOMAP_Ioctl(struct inode *inode, struct file *filp, unsigned i
             DrvMIOMap_Info_t i ;
 
             ret= copy_from_user( &i, (DrvMIOMap_Info_t*)arg, sizeof(i) ) ;
+#ifdef FG95_MIOMAP_WHITELIST
+            if (ret)
+                return -EFAULT;
+            if (i.u32Addr > U32_MAX || i.u32Size > U32_MAX)
+                return -EINVAL;
+            mutex_lock(&mpool_iomap_mutex);
+#endif
             mmioData->miomap_base = i.u32Addr ;
             mmioData->miomap_size = i.u32Size ;
+#ifdef FG95_MIOMAP_WHITELIST
+            mutex_unlock(&mpool_iomap_mutex);
+#endif
             //printk("MIOMAP_BASE=%x MIOMAP_SIZE=%x\n", MIOMAP_BASE, MIOMAP_SIZE);
         }
         break;
@@ -638,6 +662,7 @@ MSYSTEM_STATIC int __init mod_miomap_init(void)
 {
     int s32Ret;
     dev_t dev;
+    struct device *device;
 
     miomap_class = class_create(THIS_MODULE, "miomap");
     if (IS_ERR(miomap_class))
@@ -653,7 +678,8 @@ MSYSTEM_STATIC int __init mod_miomap_init(void)
     else
     {
         s32Ret = alloc_chrdev_region(&dev, MIOMapDev.s32MIOMapMinor, MOD_MIOMAP_DEVICE_COUNT, MOD_MIOMAP_NAME);
-        MIOMapDev.s32MIOMapMajor = MAJOR(dev);
+        if (!s32Ret)
+            MIOMapDev.s32MIOMapMajor = MAJOR(dev);
     }
 
     if ( 0 > s32Ret)
@@ -672,7 +698,15 @@ MSYSTEM_STATIC int __init mod_miomap_init(void)
         return s32Ret;
     }
 
-    device_create(miomap_class, NULL, dev, NULL, MOD_MIOMAP_NAME);
+    device = device_create(miomap_class, NULL, dev, NULL, MOD_MIOMAP_NAME);
+    if (IS_ERR(device))
+    {
+        s32Ret = PTR_ERR(device);
+        cdev_del(&MIOMapDev.cDevice);
+        unregister_chrdev_region(dev, MOD_MIOMAP_DEVICE_COUNT);
+        class_destroy(miomap_class);
+        return s32Ret;
+    }
 
     return 0;
 }

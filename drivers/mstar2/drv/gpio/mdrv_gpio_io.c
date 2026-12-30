@@ -81,6 +81,7 @@
 #include <linux/irqdomain.h>
 #include <linux/irqchip/chained_irq.h>
 #include <linux/gpio.h>
+#include <linux/mstar_ctv_led.h>
 #include <linux/vmalloc.h>
 #include <linux/version.h>
 
@@ -238,14 +239,17 @@ static int mstar_gpio_dt_parse_reserved_pads(int *reserved_pads)
 	/* obtain pads that are used by swi2c */
 	for_each_compatible_node(dn, NULL, "mstar,swi2c")
 	{
-		if (rsv >= GPIO_MAX_RESERVED_PIN_NUMBER)
-			break;
+		if (rsv > GPIO_MAX_RESERVED_PIN_NUMBER - 2) {
+			of_node_put(dn);
+			return -ENOSPC;
+		}
 
 		if (0 != of_property_read_u32(dn, "sda-gpio", &sda_pad) ||
 			0 != of_property_read_u32(dn, "scl-gpio", &scl_pad) )
 		{
 			GPIO_PRINT("failed to obtain pads reserved for swi2c\n");
-			continue;
+			of_node_put(dn);
+			return -EINVAL;
 		}
 
 		reserved_pads[rsv] = sda_pad;
@@ -256,13 +260,16 @@ static int mstar_gpio_dt_parse_reserved_pads(int *reserved_pads)
         /* obtain pads that are used by switch */
 	for_each_compatible_node(dn, NULL, "mstar,switch-gpio")
 	{
-		if (rsv >= GPIO_MAX_RESERVED_PIN_NUMBER)
-			break;
+		if (rsv >= GPIO_MAX_RESERVED_PIN_NUMBER) {
+			of_node_put(dn);
+			return -ENOSPC;
+		}
 
 		if (0 != of_property_read_u32(dn, "switch-gpio", &gpio_tmp))
 		{
 			GPIO_PRINT("failed to obtain pads reserved for switch-gpio\n");
-			continue;
+			of_node_put(dn);
+			return -EINVAL;
 		}
 
 		reserved_pads[rsv] = gpio_tmp;
@@ -273,13 +280,16 @@ static int mstar_gpio_dt_parse_reserved_pads(int *reserved_pads)
 	/* obtain pads that are used by wifi */
 	for_each_compatible_node(dn, NULL, "mstar,gpio-wifi-ctl")
 	{
-		if (rsv >= GPIO_MAX_RESERVED_PIN_NUMBER)
-			break;
+		if (rsv >= GPIO_MAX_RESERVED_PIN_NUMBER) {
+			of_node_put(dn);
+			return -ENOSPC;
+		}
 
 		if (0 != of_property_read_u32(dn, "wifi-ctl-gpio", &wifi_ctl_gpio))
 		{
 			GPIO_PRINT("failed to obtain pads reserved for wifi control gpio\n");
-			continue;
+			of_node_put(dn);
+			return -EINVAL;
 		}
 
 		reserved_pads[rsv] = wifi_ctl_gpio;
@@ -303,6 +313,9 @@ static int mstar_gpio_drv_probe(struct platform_device *pdev)
 	int pad;
 	int ngpio;
 	int reserved_pads[GPIO_MAX_RESERVED_PIN_NUMBER];
+	bool reserve_status_led = false;
+	bool export_pads = true;
+	struct device_node *backlight_node;
 	struct mstar_gpio_dev *gpio_dev;
         struct device_node *dn;
         struct property *prop;
@@ -334,23 +347,24 @@ static int mstar_gpio_drv_probe(struct platform_device *pdev)
 	}
 
 	ngpio = MHal_GPIO_Get_Pins_Count();
-	BUG_ON(ngpio <= 0);
+	if (ngpio <= 0)
+		return -ENODEV;
 
 	gpio_dev->pdev = pdev;
 	gpio_dev->ngpio = ngpio;
-	gpio_dev->pin_status = vmalloc(sizeof(u32) * ngpio * 2); // OEN, OUT
-        pin_disable = vmalloc(sizeof(u32) * ngpio);
-	memset(pin_disable, 0, sizeof(u32) * ngpio);
-	if (!gpio_dev->pin_status)
-	{
+	gpio_dev->pin_status = vzalloc(sizeof(u32) * ngpio * 2); /* OEN, OUT */
+	pin_disable = vzalloc(sizeof(u32) * ngpio);
+	if (!gpio_dev->pin_status || !pin_disable) {
 		dev_err(&pdev->dev, "failed to alloc memory for gpio!\n");
-		return -ENOMEM;
+		retval = -ENOMEM;
+		goto err_buffers;
 	}
 #if defined(CONFIG_OF)
 	retval = mstar_gpio_dt_parse_reserved_pads(reserved_pads);
 	if(retval < 0)
 	{
-		dev_err(&pdev->dev, "failed to obtain GPIO reserved pads\n");
+		dev_err(&pdev->dev, "failed to obtain GPIO reserved pads; skip sysfs export\n");
+		export_pads = false;
 	}
     dn = pdev->dev.of_node;
     if (dn)
@@ -403,7 +417,8 @@ load_skip_save_status_gpio_end:
         int *data = dev_get_platdata(&pdev->dev);
         if (!data){
                 dev_err(&pdev->dev, "could not get resource\n");
-                return -EINVAL;
+                retval = -EINVAL;
+                goto err_buffers;
         }
         memcpy(reserved_pads,data,sizeof(reserved_pads));
 #endif
@@ -421,18 +436,34 @@ load_skip_save_status_gpio_end:
 	{
 		dev_err(&pdev->dev, "Couldn't allocate IRQ domain\n");
 		retval = -ENXIO;
-		goto err_irq_domain;
+		goto err_buffers;
 	}
+	spin_lock_init(&gpio_dev->lock);
 	/* create irq mapping */
 	for (pad= 0; pad< gpio_dev->eint_num; pad++)
 	{
 		int irq_pad = (int)gpio_IntPad[pad];
-		irq_create_mapping(gpio_dev->irq_domain, irq_pad);
+		if (!irq_create_mapping(gpio_dev->irq_domain, irq_pad)) {
+			dev_err(&pdev->dev, "failed to map GPIO interrupt %d\n", irq_pad);
+			retval = -ENXIO;
+			goto err_mappings;
+		}
 		/*let arm gic handle the polarity and mask*/
 	}
-	gpiochip_add(&mstar_gpio_chip);
+	retval = gpiochip_add(&mstar_gpio_chip);
+	if (retval)
+		goto err_mappings;
 
-	spin_lock_init(&gpio_dev->lock);
+	if (!export_pads)
+		return 0;
+	/* An explicitly selected status LED is reserved by its backlight owner. */
+	for_each_compatible_node(backlight_node, NULL, "backlight") {
+		if (mstar_ctv_led_selected(backlight_node)) {
+			reserve_status_led = true;
+			of_node_put(backlight_node);
+			break;
+		}
+	}
 	/* export all pins except reserved to sysfs */
 	for (pad = 0; pad < ngpio; pad++)
 	{
@@ -446,6 +477,8 @@ load_skip_save_status_gpio_end:
 		}
 		if(rsv < GPIO_MAX_RESERVED_PIN_NUMBER)
 			continue;
+		if (reserve_status_led && pad == MSTAR_CTV_LED_GPIO)
+			continue;
 
 		retval = gpio_request(pad, "sysfs");
 		if (retval < 0)
@@ -458,9 +491,20 @@ load_skip_save_status_gpio_end:
 #endif
 	return 0;
 
-err_irq_domain:
+err_mappings:
+	while (pad-- > 0) {
+		unsigned int irq = irq_find_mapping(gpio_dev->irq_domain,
+						    gpio_IntPad[pad]);
+		if (irq)
+			irq_dispose_mapping(irq);
+	}
 	irq_domain_remove(gpio_dev->irq_domain);
-
+err_buffers:
+	platform_set_drvdata(pdev, NULL);
+	vfree(pin_disable);
+	pin_disable = NULL;
+	vfree(gpio_dev->pin_status);
+	gpio_dev->pin_status = NULL;
 	return retval;
 }
 

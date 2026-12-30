@@ -166,6 +166,18 @@ INTERFACE MS_BOOL _MDrv_GFLIP_RestoreFromVsyncLimitation(void);
 
 //Drv Interface related(drv interface):
 INTERFACE MS_BOOL _MDrv_GFLIP_SetFlipInfo(MS_U32 u32GopIdx, MS_U32 u32GwinIdx, MS_PHY64 u32MainAddr, MS_PHY64 u32SubAddr, MS_U32 u32TagId, MS_U32 * u32QEntry, MS_U32 *u32Result);
+/*
+ * Tracked single-window non-TLB submission: caller owns the GOP exclusively
+ * (including exclusion of legacy and multi-flip submissions), supplies a
+ * mapped address and a canonical physical window, and uses a nonzero queue
+ * threshold no greater than MAX_FLIP_ADDR_FIFO. M7332 rejects unrepresentable
+ * addresses and tags. queued remains true after enqueue followed by timeout.
+ * Neither queued nor result proves that the old buffer is retired.
+ */
+INTERFACE MS_BOOL MDrv_GFLIP_SetFlipInfoTracked(MS_U32 gop, MS_U32 gwin,
+                                    MS_PHY64 main_addr, MS_PHY64 sub_addr,
+                                    MS_U32 tag, MS_U32 *queue_entry,
+                                    MS_U32 *result, MS_BOOL *queued);
 INTERFACE MS_BOOL MDrv_GFLIP_SetTLBFlipInfo(MS_U32 u32GopIdx, MS_U32 u32GwinIdx, MS_PHY64 u32MainAddr, MS_PHY64 u32SubAddr, MS_U32 u32TagId, MS_U32 * u32QEntry, MS_U32 *u32Result, MS_BOOL bTLBenable, MS_PHY64 u32TLBAddr);
 //#ifdef	GFLIP_MULTI_FLIP
 INTERFACE MS_BOOL _MDrv_GFLIP_SetMultiFlipInfo(MS_GFLIP_MULTIINFO* pMultiFlipInfo);

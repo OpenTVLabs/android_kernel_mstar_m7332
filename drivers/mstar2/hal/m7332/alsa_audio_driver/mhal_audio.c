@@ -69,6 +69,8 @@
 
 #include <linux/fs.h>
 #include <linux/mm.h>
+#include <linux/mutex.h>
+#include <linux/spinlock.h>
 #include <asm/uaccess.h>
 
 #include "mstar/mstar_chip.h"
@@ -215,6 +217,7 @@ static int _mhal_alsa_dma_reader_set(int cmd, unsigned int *param);
 static int _mhal_alsa_dma_reader_set_sample_rate(unsigned int sample_rate);
 static int _mhal_alsa_dma_reader_set_channel_mode(unsigned int channel_mode);
 static int _mhal_alsa_dma_reader_get_inused_lines(void);
+static int _mhal_alsa_dma_reader_get_inused_lines_locked(void);
 static int _mhal_alsa_dma_reader_get_avail_lines(void);
 
 /* DMA Reader2 */
@@ -230,6 +233,7 @@ static int _mhal_alsa_dma_reader2_set(int cmd, unsigned int *param);
 static int _mhal_alsa_dma_reader2_set_sample_rate(unsigned int sample_rate);
 static int _mhal_alsa_dma_reader2_set_channel_mode(unsigned int channel_mode);
 static int _mhal_alsa_dma_reader2_get_inused_lines(void);
+static int _mhal_alsa_dma_reader2_get_inused_lines_locked(void);
 static int _mhal_alsa_dma_reader2_get_avail_lines(void);
 
 /* PCM Playback3 */
@@ -245,6 +249,7 @@ static int _mhal_alsa_pcm_playback3_set(int cmd, unsigned int *param);
 static int _mhal_alsa_pcm_playback3_set_sample_rate(unsigned int sample_rate);
 static int _mhal_alsa_pcm_playback3_set_channel_mode(unsigned int channel_mode);
 static int _mhal_alsa_pcm_playback3_get_inused_lines(void);
+static int _mhal_alsa_pcm_playback3_get_inused_lines_locked(void);
 static int _mhal_alsa_pcm_playback3_get_avail_lines(void);
 
 /* PCM Playback4 */
@@ -260,6 +265,7 @@ static int _mhal_alsa_pcm_playback4_set(int cmd, unsigned int *param);
 static int _mhal_alsa_pcm_playback4_set_sample_rate(unsigned int sample_rate);
 static int _mhal_alsa_pcm_playback4_set_channel_mode(unsigned int channel_mode);
 static int _mhal_alsa_pcm_playback4_get_inused_lines(void);
+static int _mhal_alsa_pcm_playback4_get_inused_lines_locked(void);
 static int _mhal_alsa_pcm_playback4_get_avail_lines(void);
 
 /* PCM Playback7 */
@@ -275,6 +281,7 @@ static int _mhal_alsa_pcm_playback7_set(int cmd, unsigned int *param);
 static int _mhal_alsa_pcm_playback7_set_sample_rate(unsigned int sample_rate);
 static int _mhal_alsa_pcm_playback7_set_channel_mode(unsigned int channel_mode);
 static int _mhal_alsa_pcm_playback7_get_inused_lines(void);
+static int _mhal_alsa_pcm_playback7_get_inused_lines_locked(void);
 static int _mhal_alsa_pcm_playback7_get_avail_lines(void);
 static int _mhal_alsa_pcm_playback7_mmap(struct vm_area_struct *vma);
 
@@ -816,6 +823,16 @@ static ptrdiff_t g_pcm_capture3_base_va = 0;
 static ptrdiff_t g_dmic_vdma_capture_base_va = 0;
 static ptrdiff_t g_dmic_aec_capture_base_va = 0;
 
+/* Serialize each playback engine's CPU snapshot, publish and reset.
+ * Keep buffer access, mapping, MIU flushing and delays outside these locks.
+ */
+static DEFINE_SPINLOCK(g_playback1_account_lock);
+static DEFINE_SPINLOCK(g_playback2_account_lock);
+static DEFINE_SPINLOCK(g_playback3_account_lock);
+static DEFINE_SPINLOCK(g_playback4_account_lock);
+static DEFINE_SPINLOCK(g_playback7_account_lock);
+
+static DEFINE_MUTEX(g_shm_info_lock);
 struct MStar_COMMON_PCM_SHM_Struct *g_shm_info = NULL;
 struct MStar_COMMON_PCM_SHM_Struct PCM_SHM_INFO;
 
@@ -986,121 +1003,124 @@ static int _mhal_alsa_get_share_mem(void)
 {
 	ptrdiff_t audio_share_mem_base_pa = 0;
 	ptrdiff_t audio_share_mem_base_ba = 0;
-	ptrdiff_t audio_share_mem_base_va = 0;
+	void __iomem *audio_share_mem_base_va;
+	struct MStar_COMMON_PCM_SHM_Struct *candidate;
 	unsigned int dsp2_pa = 0;
+	int ret = 0;
 
+	/* Different PCM runtimes can attempt first-time mapping concurrently. */
+	mutex_lock(&g_shm_info_lock);
 	if (g_shm_info)
-		return 0;
+		goto out_unlock;
 
 	dsp2_pa = (_mhal_alsa_read_reg(0x2A90) + ((_mhal_alsa_read_reg(0x2AC0) & 0x0F) << 16)) * _MAD_ADDR_CONVERTOR;
 
 	audio_share_mem_base_pa = (ptrdiff_t)dsp2_pa;
 	audio_share_mem_base_ba = _mhal_alsa_convert_pa_to_ba(audio_share_mem_base_pa);
-	audio_share_mem_base_va = (ptrdiff_t)ioremap_wc(audio_share_mem_base_ba, COMMON_PCM_SHM_DRAM_SIZE);
+	audio_share_mem_base_va = ioremap_wc(audio_share_mem_base_ba, COMMON_PCM_SHM_DRAM_SIZE);
 
-	g_shm_info = (struct MStar_COMMON_PCM_SHM_Struct *)audio_share_mem_base_va;
-	if (g_shm_info == NULL) {
-		return -EINVAL;
+	if (audio_share_mem_base_va == NULL) {
+		ret = -EINVAL;
+		goto out_unlock;
 	}
+	candidate = (struct MStar_COMMON_PCM_SHM_Struct *)audio_share_mem_base_va;
 
 	/* check share memory version */
-	if (g_shm_info->version != COMMON_PCM_SHM_VERSION) {
-		MAD_PRINT(KERN_ERR "WARNING! COMMON PCM SHARE MEMORY Version not match %x !!\n", g_shm_info->version);
-		g_shm_info = NULL;
-		return -EINVAL;
+	if (candidate->version != COMMON_PCM_SHM_VERSION) {
+		MAD_PRINT(KERN_ERR "WARNING! COMMON PCM SHARE MEMORY Version not match %x !!\n", candidate->version);
+		goto out_unmap;
 	}
 	/* check share memory init or not */
-	if (g_shm_info->init_flag != MAD_TRUE) {
+	if (candidate->init_flag != MAD_TRUE) {
 		MAD_PRINT(KERN_ERR "WARNING! COMMON PCM SHARE MEMORY not init !!\n");
-		g_shm_info = NULL;
-		return -EINVAL;
+		goto out_unmap;
 	}
 
 	/* check hw_dma_reader1_offset value */
-	if (g_shm_info->hw_dma_reader1_offset == 0 || (g_shm_info->hw_dma_reader1_offset & 0xFF) != 0) {
-		MAD_PRINT(KERN_ERR "WARNING! hw_dma_reader1_offset is not right %x !!\n", g_shm_info->hw_dma_reader1_offset);
-		g_shm_info = NULL;
-		return -EINVAL;
+	if (candidate->hw_dma_reader1_offset == 0 || (candidate->hw_dma_reader1_offset & 0xFF) != 0) {
+		MAD_PRINT(KERN_ERR "WARNING! hw_dma_reader1_offset is not right %x !!\n", candidate->hw_dma_reader1_offset);
+		goto out_unmap;
 	}
 
 	/* check hw_dma_reader2_offset value */
-	if (g_shm_info->hw_dma_reader2_offset == 0 || (g_shm_info->hw_dma_reader2_offset & 0xFF) != 0) {
-		MAD_PRINT(KERN_ERR "WARNING! hw_dma_reader2_offset is not right %x !!\n", g_shm_info->hw_dma_reader2_offset);
-		g_shm_info = NULL;
-		return -EINVAL;
+	if (candidate->hw_dma_reader2_offset == 0 || (candidate->hw_dma_reader2_offset & 0xFF) != 0) {
+		MAD_PRINT(KERN_ERR "WARNING! hw_dma_reader2_offset is not right %x !!\n", candidate->hw_dma_reader2_offset);
+		goto out_unmap;
 	}
 
 	/* check sw_dma_reader1_offset value */
-	if (g_shm_info->sw_dma_reader1_offset == 0 || (g_shm_info->sw_dma_reader1_offset & 0xFF) != 0) {
-		MAD_PRINT(KERN_ERR "WARNING! sw_dma_reader1_offset is not right %x !!\n", g_shm_info->sw_dma_reader1_offset);
-		g_shm_info = NULL;
-		return -EINVAL;
+	if (candidate->sw_dma_reader1_offset == 0 || (candidate->sw_dma_reader1_offset & 0xFF) != 0) {
+		MAD_PRINT(KERN_ERR "WARNING! sw_dma_reader1_offset is not right %x !!\n", candidate->sw_dma_reader1_offset);
+		goto out_unmap;
 	}
 
 	/* check sw_dma_reader2_offset value */
-	if (g_shm_info->sw_dma_reader2_offset == 0 || (g_shm_info->sw_dma_reader2_offset & 0xFF) != 0) {
-		MAD_PRINT(KERN_ERR "WARNING! sw_dma_reader2_offset is not right %x !!\n", g_shm_info->sw_dma_reader2_offset);
-		g_shm_info = NULL;
-		return -EINVAL;
+	if (candidate->sw_dma_reader2_offset == 0 || (candidate->sw_dma_reader2_offset & 0xFF) != 0) {
+		MAD_PRINT(KERN_ERR "WARNING! sw_dma_reader2_offset is not right %x !!\n", candidate->sw_dma_reader2_offset);
+		goto out_unmap;
 	}
 
 	/* check capture1_offset value */
-	if (g_shm_info->capture1_offset == 0 || (g_shm_info->capture1_offset & 0xFF) != 0) {
-		MAD_PRINT(KERN_ERR "WARNING! capture1_offset is not right %x !!\n", g_shm_info->capture1_offset);
-		g_shm_info = NULL;
-		return -EINVAL;
+	if (candidate->capture1_offset == 0 || (candidate->capture1_offset & 0xFF) != 0) {
+		MAD_PRINT(KERN_ERR "WARNING! capture1_offset is not right %x !!\n", candidate->capture1_offset);
+		goto out_unmap;
 	}
 
 	/* check capture2_offset value */
-	if (g_shm_info->capture2_offset == 0 || (g_shm_info->capture2_offset & 0xFF) != 0) {
-		MAD_PRINT(KERN_ERR "WARNING! capture2_offset is not right %x !!\n", g_shm_info->capture2_offset);
-		g_shm_info = NULL;
-		return -EINVAL;
+	if (candidate->capture2_offset == 0 || (candidate->capture2_offset & 0xFF) != 0) {
+		MAD_PRINT(KERN_ERR "WARNING! capture2_offset is not right %x !!\n", candidate->capture2_offset);
+		goto out_unmap;
 	}
 
 	/* check capture3_offset value */
-	if (g_shm_info->capture3_offset == 0 || (g_shm_info->capture3_offset & 0xFF) != 0) {
-		MAD_PRINT(KERN_ERR "WARNING! capture3_offset is not right %x !!\n", g_shm_info->capture3_offset);
-		g_shm_info = NULL;
-		return -EINVAL;
+	if (candidate->capture3_offset == 0 || (candidate->capture3_offset & 0xFF) != 0) {
+		MAD_PRINT(KERN_ERR "WARNING! capture3_offset is not right %x !!\n", candidate->capture3_offset);
+		goto out_unmap;
 	}
 
 	/* check dmic_vdma_offset value */
-	if (g_shm_info->dmic_capture_offset == 0 || (g_shm_info->dmic_capture_offset & 0xFF) != 0) {
-		MAD_PRINT(KERN_ERR "WARNING! dmic_capture_offset is not right %x !!\n", g_shm_info->dmic_capture_offset);
-		g_shm_info = NULL;
-		return -EINVAL;
+	if (candidate->dmic_capture_offset == 0 || (candidate->dmic_capture_offset & 0xFF) != 0) {
+		MAD_PRINT(KERN_ERR "WARNING! dmic_capture_offset is not right %x !!\n", candidate->dmic_capture_offset);
+		goto out_unmap;
 	}
 
 	/* check dmic_aecdma_offset value */
-	if (g_shm_info->aec_capture_offset == 0 || (g_shm_info->aec_capture_offset & 0xFF) != 0) {
-		MAD_PRINT(KERN_ERR "WARNING! aec_capture_offset is not right %x !!\n", g_shm_info->aec_capture_offset);
-		g_shm_info = NULL;
-		return -EINVAL;
+	if (candidate->aec_capture_offset == 0 || (candidate->aec_capture_offset & 0xFF) != 0) {
+		MAD_PRINT(KERN_ERR "WARNING! aec_capture_offset is not right %x !!\n", candidate->aec_capture_offset);
+		goto out_unmap;
 	}
 
-	PCM_SHM_INFO.version = g_shm_info->version;
-	PCM_SHM_INFO.init_flag = g_shm_info->init_flag;
-	PCM_SHM_INFO.hw_dma_reader1_offset = g_shm_info->hw_dma_reader1_offset;
-	PCM_SHM_INFO.hw_dma_reader1_size = g_shm_info->hw_dma_reader1_size;
-	PCM_SHM_INFO.hw_dma_reader2_offset = g_shm_info->hw_dma_reader2_offset;
-	PCM_SHM_INFO.hw_dma_reader2_size = g_shm_info->hw_dma_reader2_size;
-	PCM_SHM_INFO.sw_dma_reader1_offset = g_shm_info->sw_dma_reader1_offset;
-	PCM_SHM_INFO.sw_dma_reader1_size = g_shm_info->sw_dma_reader1_size;
-	PCM_SHM_INFO.sw_dma_reader2_offset = g_shm_info->sw_dma_reader2_offset;
-	PCM_SHM_INFO.sw_dma_reader2_size = g_shm_info->sw_dma_reader2_size;
-	PCM_SHM_INFO.capture1_offset = g_shm_info->capture1_offset;
-	PCM_SHM_INFO.capture1_size = g_shm_info->capture1_size;
-	PCM_SHM_INFO.capture2_offset = g_shm_info->capture2_offset;
-	PCM_SHM_INFO.capture2_size = g_shm_info->capture2_size;
-	PCM_SHM_INFO.capture3_offset = g_shm_info->capture3_offset;
-	PCM_SHM_INFO.capture3_size = g_shm_info->capture3_size;
-	PCM_SHM_INFO.dmic_capture_offset = g_shm_info->dmic_capture_offset;
-	PCM_SHM_INFO.dmic_capture_size = g_shm_info->dmic_capture_size;
-	PCM_SHM_INFO.aec_capture_offset = g_shm_info->aec_capture_offset;
-	PCM_SHM_INFO.aec_capture_size = g_shm_info->aec_capture_size;
+	PCM_SHM_INFO.version = candidate->version;
+	PCM_SHM_INFO.init_flag = candidate->init_flag;
+	PCM_SHM_INFO.hw_dma_reader1_offset = candidate->hw_dma_reader1_offset;
+	PCM_SHM_INFO.hw_dma_reader1_size = candidate->hw_dma_reader1_size;
+	PCM_SHM_INFO.hw_dma_reader2_offset = candidate->hw_dma_reader2_offset;
+	PCM_SHM_INFO.hw_dma_reader2_size = candidate->hw_dma_reader2_size;
+	PCM_SHM_INFO.sw_dma_reader1_offset = candidate->sw_dma_reader1_offset;
+	PCM_SHM_INFO.sw_dma_reader1_size = candidate->sw_dma_reader1_size;
+	PCM_SHM_INFO.sw_dma_reader2_offset = candidate->sw_dma_reader2_offset;
+	PCM_SHM_INFO.sw_dma_reader2_size = candidate->sw_dma_reader2_size;
+	PCM_SHM_INFO.capture1_offset = candidate->capture1_offset;
+	PCM_SHM_INFO.capture1_size = candidate->capture1_size;
+	PCM_SHM_INFO.capture2_offset = candidate->capture2_offset;
+	PCM_SHM_INFO.capture2_size = candidate->capture2_size;
+	PCM_SHM_INFO.capture3_offset = candidate->capture3_offset;
+	PCM_SHM_INFO.capture3_size = candidate->capture3_size;
+	PCM_SHM_INFO.dmic_capture_offset = candidate->dmic_capture_offset;
+	PCM_SHM_INFO.dmic_capture_size = candidate->dmic_capture_size;
+	PCM_SHM_INFO.aec_capture_offset = candidate->aec_capture_offset;
+	PCM_SHM_INFO.aec_capture_size = candidate->aec_capture_size;
 
-	return 0;
+	/* Publish only after validation and the complete initial snapshot. */
+	smp_store_release(&g_shm_info, candidate);
+	goto out_unlock;
+
+out_unmap:
+	iounmap(audio_share_mem_base_va);
+	ret = -EINVAL;
+out_unlock:
+	mutex_unlock(&g_shm_info_lock);
+	return ret;
 }
 
 static char _mhal_alsa_get_ch_num(char dma)
@@ -1157,6 +1177,7 @@ static unsigned int _mhal_alsa_get_input_mux_reg(char dma)
 /* Initiate DMA Reader */
 static int _mhal_alsa_dma_reader_init(void)
 {
+	unsigned long flags;
 	struct MStar_DMA_Reader_Struct *dma_reader = &g_dma_reader;
 	unsigned int audio_pcm_dmaRdr_bufSz = 0;  /* must be multiple of DMA_RDR_PCM_BUF_UNIT*2 (= 0x2000) */
 	unsigned int audio_pcm_dmaRdr_offset = _MAD_DMA_READER_BASE_OFFSET;
@@ -1209,6 +1230,7 @@ static int _mhal_alsa_dma_reader_init(void)
 	//MAD_PRINT(KERN_INFO "PCM Playback1 buffer start address = 0x%08X\n", dma_reader->buffer.addr);
 	//MAD_PRINT(KERN_INFO "PCM Playback1 buffer end address = 0x%08X\n", (dma_reader->buffer.addr + dma_reader->buffer.size));
 
+	spin_lock_irqsave(&g_playback1_account_lock, flags);
 	/* initial DMA Reader v2-1 */
 	_mhal_alsa_write2_reg(0x3E40, 0x0);
 	_mhal_alsa_write2_reg(0x3E42, ((audio_pcm_dmaRdr_base_pa /_MAD_BYTES_IN_LINE) & 0xFFFF));
@@ -1225,6 +1247,7 @@ static int _mhal_alsa_dma_reader_init(void)
 
 	/* reset written size */
 	dma_reader->written_size = 0;
+	spin_unlock_irqrestore(&g_playback1_account_lock, flags);
 
 	/* clear DMA reader buffer */
 	memset((void *)dma_reader->buffer.addr, 0x00, dma_reader->buffer.size);
@@ -1292,9 +1315,11 @@ static int _mhal_alsa_dma_reader_start(void)
 /* Stop DMA Reader */
 static int _mhal_alsa_dma_reader_stop(void)
 {
+	unsigned long flags;
 	struct MStar_DMA_Reader_Struct *dma_reader = &g_dma_reader;
 	//MAD_PRINT(KERN_INFO "Stop MStar PCM Playback1 engine\n");
 
+	spin_lock_irqsave(&g_playback1_account_lock, flags);
 	/* clear wr cntrs */
 	_mhal_alsa_write2_mask_reg(0x3E48, 0xFFFF, 0x0000);
 
@@ -1312,6 +1337,7 @@ static int _mhal_alsa_dma_reader_stop(void)
 	dma_reader->written_size = 0;
 
 	dma_reader->status = E_STOP;
+	spin_unlock_irqrestore(&g_playback1_account_lock, flags);
 
 	return 0;
 }
@@ -1341,6 +1367,7 @@ static int _mhal_alsa_dma_reader_suspend(void)
 /* Write PCM to DMA Reader */
 static unsigned int _mhal_alsa_dma_reader_write(void *buffer, unsigned int bytes)
 {
+	unsigned long flags;
 	struct MStar_DMA_Reader_Struct *dma_reader = &g_dma_reader;
 	unsigned char *bufptr = (unsigned char *)buffer;
     unsigned char *w_ptr = NULL;
@@ -1406,6 +1433,7 @@ static unsigned int _mhal_alsa_dma_reader_write(void *buffer, unsigned int bytes
 		/* flush MIU */
 		Chip_Flush_Memory();
 
+		spin_lock_irqsave(&g_playback1_account_lock, flags);
 		/* update copied size to DMA Reader v2-1 */
 		copy_size += dma_reader->remain_size;
 		_mhal_alsa_write2_mask_reg(0x3E40, 0x0010, 0x0000);
@@ -1414,6 +1442,7 @@ static unsigned int _mhal_alsa_dma_reader_write(void *buffer, unsigned int bytes
 		dma_reader->remain_size = copy_size % _MAD_BYTES_IN_LINE;
 		dma_reader->written_size += (copy_size - dma_reader->remain_size);
 		dma_reader->status = E_START;
+		spin_unlock_irqrestore(&g_playback1_account_lock, flags);
 
 		return bytes;
 	}
@@ -1511,12 +1540,15 @@ static int _mhal_alsa_dma_reader_get(int cmd, unsigned int *param)
 
 		case E_PCM_PLAYBACK_GET_BUFFER_CONSUMED_BYTES:
 		{
+			unsigned long flags;
 			int inused_bytes = 0;
 			int consumed_bytes = 0;
 
-			inused_bytes = _mhal_alsa_dma_reader_get_inused_lines() * _MAD_BYTES_IN_LINE;
+			spin_lock_irqsave(&g_playback1_account_lock, flags);
+			inused_bytes = _mhal_alsa_dma_reader_get_inused_lines_locked() * _MAD_BYTES_IN_LINE;
 			consumed_bytes = dma_reader->written_size - inused_bytes;
 			dma_reader->written_size = inused_bytes;
+			spin_unlock_irqrestore(&g_playback1_account_lock, flags);
 			*param = consumed_bytes;
 
 			/* report actual level to driver layer */
@@ -1541,7 +1573,7 @@ static int _mhal_alsa_dma_reader_get(int cmd, unsigned int *param)
 
 		case E_PCM_PLAYBACK_GET_DEVICE_USED:
 		{
-			if (g_shm_info == NULL) {
+			if (smp_load_acquire(&g_shm_info) == NULL) {
 				err = _mhal_alsa_get_share_mem();
 				if (err < 0)
 					break;
@@ -1603,7 +1635,7 @@ static int _mhal_alsa_dma_reader_set(int cmd, unsigned int *param)
 }
 
 /* Get DMA Reader PCM buffer level */
-static int _mhal_alsa_dma_reader_get_inused_lines(void)
+static int _mhal_alsa_dma_reader_get_inused_lines_locked(void)
 {
 	int inused_lines = 0;
 
@@ -1611,6 +1643,18 @@ static int _mhal_alsa_dma_reader_get_inused_lines(void)
 	_mhal_alsa_write2_mask_reg(0x3E40, 0x0020, 0x0020);
 	inused_lines = _mhal_alsa_read2_reg(0x3E54);
 	_mhal_alsa_write2_mask_reg(0x3E40, 0x0020, 0x0000);
+
+	return inused_lines;
+}
+
+static int _mhal_alsa_dma_reader_get_inused_lines(void)
+{
+	unsigned long flags;
+	int inused_lines;
+
+	spin_lock_irqsave(&g_playback1_account_lock, flags);
+	inused_lines = _mhal_alsa_dma_reader_get_inused_lines_locked();
+	spin_unlock_irqrestore(&g_playback1_account_lock, flags);
 
 	return inused_lines;
 }
@@ -1749,6 +1793,7 @@ static int _mhal_alsa_dma_reader_set_channel_mode(unsigned int channel_mode)
 /* Initiate DMA Reader2 */
 static int _mhal_alsa_dma_reader2_init(void)
 {
+	unsigned long flags;
 	struct MStar_DMA_Reader_Struct *dma_reader = &g_dma_reader2;
 	unsigned int audio_pcm_dmaRdr_bufSz = 0;  /* must be multiple of DMA_RDR_PCM_BUF_UNIT*2 (= 0x2000) */
 	unsigned int audio_pcm_dmaRdr_offset = _MAD_DMA_READER2_BASE_OFFSET;
@@ -1801,6 +1846,7 @@ static int _mhal_alsa_dma_reader2_init(void)
 	//MAD_PRINT(KERN_INFO "PCM Playback2 buffer start address = 0x%08X\n", dma_reader->buffer.addr);
 	//MAD_PRINT(KERN_INFO "PCM Playback2 buffer end address = 0x%08X\n", (dma_reader->buffer.addr + dma_reader->buffer.size));
 
+	spin_lock_irqsave(&g_playback2_account_lock, flags);
 	/* initial DMA Reader v2-2 */
 	_mhal_alsa_write2_reg(0x3E60, 0x0);
 	_mhal_alsa_write2_reg(0x3E62, ((audio_pcm_dmaRdr_base_pa /_MAD_BYTES_IN_LINE) & 0xFFFF));
@@ -1817,6 +1863,7 @@ static int _mhal_alsa_dma_reader2_init(void)
 
 	/* reset written size */
 	dma_reader->written_size = 0;
+	spin_unlock_irqrestore(&g_playback2_account_lock, flags);
 
 	/* clear DMA reader buffer */
 	memset((void *)dma_reader->buffer.addr, 0x00, dma_reader->buffer.size);
@@ -1884,9 +1931,11 @@ static int _mhal_alsa_dma_reader2_start(void)
 /* Stop DMA Reader2 */
 static int _mhal_alsa_dma_reader2_stop(void)
 {
+	unsigned long flags;
 	struct MStar_DMA_Reader_Struct *dma_reader = &g_dma_reader2;
 	//MAD_PRINT(KERN_INFO "Stop MStar PCM Playback2 engine\n");
 
+	spin_lock_irqsave(&g_playback2_account_lock, flags);
 	/* clear wr cntrs */
 	_mhal_alsa_write2_mask_reg(0x3E68, 0xFFFF, 0x0000);
 
@@ -1904,6 +1953,7 @@ static int _mhal_alsa_dma_reader2_stop(void)
 	dma_reader->written_size = 0;
 
 	dma_reader->status = E_STOP;
+	spin_unlock_irqrestore(&g_playback2_account_lock, flags);
 
 	return 0;
 }
@@ -1933,6 +1983,7 @@ static int _mhal_alsa_dma_reader2_suspend(void)
 /* Write PCM to DMA Reader2 */
 static unsigned int _mhal_alsa_dma_reader2_write(void *buffer, unsigned int bytes)
 {
+	unsigned long flags;
 	struct MStar_DMA_Reader_Struct *dma_reader = &g_dma_reader2;
 	unsigned char *bufptr = (unsigned char *)buffer;
     unsigned char *w_ptr = NULL;
@@ -1998,6 +2049,7 @@ static unsigned int _mhal_alsa_dma_reader2_write(void *buffer, unsigned int byte
 		/* flush MIU */
 		Chip_Flush_Memory();
 
+		spin_lock_irqsave(&g_playback2_account_lock, flags);
 		/* update copied size to DMA Reader v2-2 */
 		copy_size += dma_reader->remain_size;
 		_mhal_alsa_write2_mask_reg(0x3E60, 0x0010, 0x0000);
@@ -2006,6 +2058,7 @@ static unsigned int _mhal_alsa_dma_reader2_write(void *buffer, unsigned int byte
 		dma_reader->remain_size = copy_size % _MAD_BYTES_IN_LINE;
 		dma_reader->written_size += (copy_size - dma_reader->remain_size);
 		dma_reader->status = E_START;
+		spin_unlock_irqrestore(&g_playback2_account_lock, flags);
 
 		return bytes;
 	}
@@ -2103,12 +2156,15 @@ static int _mhal_alsa_dma_reader2_get(int cmd, unsigned int *param)
 
 		case E_PCM_PLAYBACK_GET_BUFFER_CONSUMED_BYTES:
 		{
+			unsigned long flags;
 			int inused_bytes = 0;
 			int consumed_bytes = 0;
 
-			inused_bytes = _mhal_alsa_dma_reader2_get_inused_lines() * _MAD_BYTES_IN_LINE;
+			spin_lock_irqsave(&g_playback2_account_lock, flags);
+			inused_bytes = _mhal_alsa_dma_reader2_get_inused_lines_locked() * _MAD_BYTES_IN_LINE;
 			consumed_bytes = dma_reader->written_size - inused_bytes;
 			dma_reader->written_size = inused_bytes;
+			spin_unlock_irqrestore(&g_playback2_account_lock, flags);
 			*param = consumed_bytes;
 
 			/* report actual level to driver layer */
@@ -2133,7 +2189,7 @@ static int _mhal_alsa_dma_reader2_get(int cmd, unsigned int *param)
 
 		case E_PCM_PLAYBACK_GET_DEVICE_USED:
 		{
-			if (g_shm_info == NULL) {
+			if (smp_load_acquire(&g_shm_info) == NULL) {
 				err = _mhal_alsa_get_share_mem();
 				if (err < 0)
 					break;
@@ -2195,7 +2251,7 @@ static int _mhal_alsa_dma_reader2_set(int cmd, unsigned int *param)
 }
 
 /* Get DMA Reader2 PCM buffer level */
-static int _mhal_alsa_dma_reader2_get_inused_lines(void)
+static int _mhal_alsa_dma_reader2_get_inused_lines_locked(void)
 {
 	int inused_lines = 0;
 
@@ -2203,6 +2259,18 @@ static int _mhal_alsa_dma_reader2_get_inused_lines(void)
 	_mhal_alsa_write2_mask_reg(0x3E60, 0x0020, 0x0020);
 	inused_lines = _mhal_alsa_read2_reg(0x3E74);
 	_mhal_alsa_write2_mask_reg(0x3E60, 0x0020, 0x0000);
+
+	return inused_lines;
+}
+
+static int _mhal_alsa_dma_reader2_get_inused_lines(void)
+{
+	unsigned long flags;
+	int inused_lines;
+
+	spin_lock_irqsave(&g_playback2_account_lock, flags);
+	inused_lines = _mhal_alsa_dma_reader2_get_inused_lines_locked();
+	spin_unlock_irqrestore(&g_playback2_account_lock, flags);
 
 	return inused_lines;
 }
@@ -2341,6 +2409,7 @@ static int _mhal_alsa_dma_reader2_set_channel_mode(unsigned int channel_mode)
 /* Initiate PCM Playback3 */
 static int _mhal_alsa_pcm_playback3_init(void)
 {
+	unsigned long flags;
 	struct MStar_DMA_Reader_Struct *pcm_playback = &g_pcm_playback3;
 	ptrdiff_t audio_pcm_dmaRdr_base_pa = 0;
 	ptrdiff_t audio_pcm_dmaRdr_base_ba = 0;
@@ -2389,6 +2458,7 @@ static int _mhal_alsa_pcm_playback3_init(void)
 	//MAD_PRINT(KERN_INFO "PCM Playback3 buffer start address = 0x%08X\n", pcm_playback->buffer.addr);
 	//MAD_PRINT(KERN_INFO "PCM Playback3 buffer end address = 0x%08X\n", (pcm_playback->buffer.addr + pcm_playback->buffer.size));
 
+	spin_lock_irqsave(&g_playback3_account_lock, flags);
 	/* enable PCM playback3 engine */
 	_mhal_alsa_write_mask_reg(0x2D36, 0x0010, 0x0010);
 	/* reset PCM playback3 engine */
@@ -2402,6 +2472,7 @@ static int _mhal_alsa_pcm_playback3_init(void)
 
 	/* reset written size */
 	pcm_playback->written_size = 0;
+	spin_unlock_irqrestore(&g_playback3_account_lock, flags);
 
 	/* clear PCM playback3 pcm buffer */
 	memset((void *)pcm_playback->buffer.addr, 0x00, pcm_playback->buffer.size);
@@ -2413,15 +2484,18 @@ static int _mhal_alsa_pcm_playback3_init(void)
 /* Exit PCM Playback3 */
 static int _mhal_alsa_pcm_playback3_exit(void)
 {
+	unsigned long flags;
 	struct MStar_DMA_Reader_Struct *pcm_playback = &g_pcm_playback3;
 	MAD_PRINT(KERN_INFO "Exit MStar PCM Playback3 engine\n");
 
+	spin_lock_irqsave(&g_playback3_account_lock, flags);
 	/* reset PCM playback3 engine */
 	_mhal_alsa_write_mask_reg(0x2D36, 0x0001, 0x0001);
 	_mhal_alsa_write_mask_reg(0x2D36, 0x0010, 0x0000);
 
 	/* clear PCM playback3 write pointer */
 	_mhal_alsa_write_mask_reg(0x2D34, 0xFFFF, 0x0000);
+	spin_unlock_irqrestore(&g_playback3_account_lock, flags);
 
 	if (g_pcm_dmaRdr3_base_va != 0) {
 		if (pcm_playback->buffer.addr) {
@@ -2448,6 +2522,7 @@ static int _mhal_alsa_pcm_playback3_exit(void)
 /* Start PCM Playback3 */
 static int _mhal_alsa_pcm_playback3_start(void)
 {
+	unsigned long flags;
 	unsigned int input_mux_reg = 0x2C69;
 	unsigned int ret = 0;
 	//MAD_PRINT(KERN_INFO "Start MStar PCM Playback3 engine\n");
@@ -2459,8 +2534,10 @@ static int _mhal_alsa_pcm_playback3_start(void)
 		}
 	}
 
+	spin_lock_irqsave(&g_playback3_account_lock, flags);
 	/* start PCM playback3 engine */
 	_mhal_alsa_write_mask_reg(0x2D36, 0x0003, 0x0002);
+	spin_unlock_irqrestore(&g_playback3_account_lock, flags);
 
 	_mhal_alsa_write_mask_byte(input_mux_reg, 0x9F, 0x8C); /* CH7 sel to SW DMA Reader */
 
@@ -2470,9 +2547,11 @@ static int _mhal_alsa_pcm_playback3_start(void)
 /* Stop PCM Playback3 */
 static int _mhal_alsa_pcm_playback3_stop(void)
 {
+	unsigned long flags;
 	struct MStar_DMA_Reader_Struct *pcm_playback = &g_pcm_playback3;
 	//MAD_PRINT(KERN_INFO "Stop MStar PCM Playback3 engine\n");
 
+	spin_lock_irqsave(&g_playback3_account_lock, flags);
 	/* reset PCM playback3 engine */
 	_mhal_alsa_write_mask_reg(0x2D36, 0x0001, 0x0001);
 
@@ -2489,6 +2568,7 @@ static int _mhal_alsa_pcm_playback3_stop(void)
 	pcm_playback->written_size = 0;
 
 	pcm_playback->status = E_STOP;
+	spin_unlock_irqrestore(&g_playback3_account_lock, flags);
 
 	return 0;
 }
@@ -2518,6 +2598,7 @@ static int _mhal_alsa_pcm_playback3_suspend(void)
 /* Write PCM to PCM Playback3 */
 static unsigned int _mhal_alsa_pcm_playback3_write(void *buffer, unsigned int bytes)
 {
+	unsigned long flags;
 	struct MStar_DMA_Reader_Struct *pcm_playback = &g_pcm_playback3;
 	unsigned char *buffer_tmp = (unsigned char *)buffer;
 	unsigned int w_ptr_offset = 0;
@@ -2565,11 +2646,13 @@ static unsigned int _mhal_alsa_pcm_playback3_write(void *buffer, unsigned int by
 	/* flush MIU */
 	Chip_Flush_Memory();
 
+	spin_lock_irqsave(&g_playback3_account_lock, flags);
 	/* update PCM playback3 write pointer */
 	w_ptr_offset = pcm_playback->buffer.w_ptr - pcm_playback->buffer.addr;
 	_mhal_alsa_write_mask_reg(0x2D34, 0xFFFF, (w_ptr_offset / _MAD_BYTES_IN_LINE));
 	pcm_playback->written_size += (copy_size - pcm_playback->remain_size);
 	pcm_playback->status = E_START;
+	spin_unlock_irqrestore(&g_playback3_account_lock, flags);
 	/* ensure write pointer can be applied */
 	mdelay(1);
 
@@ -2664,12 +2747,15 @@ static int _mhal_alsa_pcm_playback3_get(int cmd, unsigned int *param)
 
 		case E_PCM_PLAYBACK_GET_BUFFER_CONSUMED_BYTES:
 		{
+			unsigned long flags;
 			int inused_bytes = 0;
 			int consumed_bytes = 0;
 
-			inused_bytes = _mhal_alsa_pcm_playback3_get_inused_lines() * _MAD_BYTES_IN_LINE;
+			spin_lock_irqsave(&g_playback3_account_lock, flags);
+			inused_bytes = _mhal_alsa_pcm_playback3_get_inused_lines_locked() * _MAD_BYTES_IN_LINE;
 			consumed_bytes = pcm_playback->written_size - inused_bytes;
 			pcm_playback->written_size = inused_bytes;
+			spin_unlock_irqrestore(&g_playback3_account_lock, flags);
 			*param = consumed_bytes;
 
 			/* report actual level to driver layer */
@@ -2694,7 +2780,7 @@ static int _mhal_alsa_pcm_playback3_get(int cmd, unsigned int *param)
 
 		case E_PCM_PLAYBACK_GET_DEVICE_USED:
 		{
-			if (g_shm_info == NULL) {
+			if (smp_load_acquire(&g_shm_info) == NULL) {
 				err = _mhal_alsa_get_share_mem();
 				if (err < 0)
 					break;
@@ -2756,13 +2842,25 @@ static int _mhal_alsa_pcm_playback3_set(int cmd, unsigned int *param)
 }
 
 /* Get PCM Playback3 buffer level */
-static int _mhal_alsa_pcm_playback3_get_inused_lines(void)
+static int _mhal_alsa_pcm_playback3_get_inused_lines_locked(void)
 {
 	int inused_lines = 0;
 
 	_mhal_alsa_write_mask_reg(0x2D36, 0x0008, 0x0008);
 	inused_lines = _mhal_alsa_read_reg(0x2DE2);
 	_mhal_alsa_write_mask_reg(0x2D36, 0x0008, 0x0000);
+
+	return inused_lines;
+}
+
+static int _mhal_alsa_pcm_playback3_get_inused_lines(void)
+{
+	unsigned long flags;
+	int inused_lines;
+
+	spin_lock_irqsave(&g_playback3_account_lock, flags);
+	inused_lines = _mhal_alsa_pcm_playback3_get_inused_lines_locked();
+	spin_unlock_irqrestore(&g_playback3_account_lock, flags);
 
 	return inused_lines;
 }
@@ -2898,6 +2996,7 @@ static int _mhal_alsa_pcm_playback3_set_channel_mode(unsigned int channel_mode)
 /* Initiate PCM Playback4 */
 static int _mhal_alsa_pcm_playback4_init(void)
 {
+	unsigned long flags;
 	struct MStar_DMA_Reader_Struct *pcm_playback = &g_pcm_playback4;
 	ptrdiff_t audio_pcm_dmaRdr_base_pa = 0;
 	ptrdiff_t audio_pcm_dmaRdr_base_ba = 0;
@@ -2946,6 +3045,7 @@ static int _mhal_alsa_pcm_playback4_init(void)
 	//MAD_PRINT(KERN_INFO "PCM Playback4 buffer start address = 0x%08X\n", pcm_playback->buffer.addr);
 	//MAD_PRINT(KERN_INFO "PCM Playback4 buffer end address = 0x%08X\n", (pcm_playback->buffer.addr + pcm_playback->buffer.size));
 
+	spin_lock_irqsave(&g_playback4_account_lock, flags);
 	/* enable PCM playback4 engine */
 	_mhal_alsa_write_mask_reg(0x2E26, 0x0010, 0x0010);
 	/* reset PCM playback4 engine */
@@ -2959,6 +3059,7 @@ static int _mhal_alsa_pcm_playback4_init(void)
 
 	/* reset written size */
 	pcm_playback->written_size = 0;
+	spin_unlock_irqrestore(&g_playback4_account_lock, flags);
 
 	/* clear PCM playback4 pcm buffer */
 	memset((void *)pcm_playback->buffer.addr, 0x00, pcm_playback->buffer.size);
@@ -2970,15 +3071,18 @@ static int _mhal_alsa_pcm_playback4_init(void)
 /* Exit PCM Playback4 */
 static int _mhal_alsa_pcm_playback4_exit(void)
 {
+	unsigned long flags;
 	struct MStar_DMA_Reader_Struct *pcm_playback = &g_pcm_playback4;
 	MAD_PRINT(KERN_INFO "Exit MStar PCM Playback4 engine\n");
 
+	spin_lock_irqsave(&g_playback4_account_lock, flags);
 	/* reset PCM playback4 engine */
 	_mhal_alsa_write_mask_reg(0x2E26, 0x0001, 0x0001);
 	_mhal_alsa_write_mask_reg(0x2E26, 0x0010, 0x0000);
 
 	/* clear PCM playback4 write pointer */
 	_mhal_alsa_write_mask_reg(0x2E24, 0xFFFF, 0x0000);
+	spin_unlock_irqrestore(&g_playback4_account_lock, flags);
 
 	if (g_pcm_dmaRdr4_base_va != 0) {
 		if (pcm_playback->buffer.addr) {
@@ -3005,11 +3109,14 @@ static int _mhal_alsa_pcm_playback4_exit(void)
 /* Start PCM Playback4 */
 static int _mhal_alsa_pcm_playback4_start(void)
 {
+	unsigned long flags;
 	struct MStar_DMA_Reader_Struct *pcm_playback = &g_pcm_playback4;
 	MAD_PRINT(KERN_INFO "Start MStar PCM Playback4 engine\n");
 
+	spin_lock_irqsave(&g_playback4_account_lock, flags);
 	/* start PCM playback4 engine */
 	_mhal_alsa_write_mask_reg(0x2E26, 0x0003, 0x0002);
+	spin_unlock_irqrestore(&g_playback4_account_lock, flags);
 
 	return 0;
 }
@@ -3017,9 +3124,11 @@ static int _mhal_alsa_pcm_playback4_start(void)
 /* Stop PCM Playback4 */
 static int _mhal_alsa_pcm_playback4_stop(void)
 {
+	unsigned long flags;
 	struct MStar_DMA_Reader_Struct *pcm_playback = &g_pcm_playback4;
 	//MAD_PRINT(KERN_INFO "Stop MStar PCM Playback4 engine\n");
 
+	spin_lock_irqsave(&g_playback4_account_lock, flags);
 	/* reset PCM playback4 engine */
 	_mhal_alsa_write_mask_reg(0x2E26, 0x0001, 0x0001);
 
@@ -3036,6 +3145,7 @@ static int _mhal_alsa_pcm_playback4_stop(void)
 	pcm_playback->written_size = 0;
 
 	pcm_playback->status = E_STOP;
+	spin_unlock_irqrestore(&g_playback4_account_lock, flags);
 
 	return 0;
 }
@@ -3065,6 +3175,7 @@ static int _mhal_alsa_pcm_playback4_suspend(void)
 /* Write PCM to PCM Playback4 */
 static unsigned int _mhal_alsa_pcm_playback4_write(void *buffer, unsigned int bytes)
 {
+	unsigned long flags;
 	struct MStar_DMA_Reader_Struct *pcm_playback = &g_pcm_playback4;
 	unsigned char *buffer_tmp = (unsigned char *)buffer;
 	unsigned int w_ptr_offset = 0;
@@ -3112,11 +3223,13 @@ static unsigned int _mhal_alsa_pcm_playback4_write(void *buffer, unsigned int by
 	/* flush MIU */
 	Chip_Flush_Memory();
 
+	spin_lock_irqsave(&g_playback4_account_lock, flags);
 	/* update PCM playback4 write pointer */
 	w_ptr_offset = pcm_playback->buffer.w_ptr - pcm_playback->buffer.addr;
 	_mhal_alsa_write_mask_reg(0x2E24, 0xFFFF, (w_ptr_offset / _MAD_BYTES_IN_LINE));
 	pcm_playback->written_size += (copy_size - pcm_playback->remain_size);
 	pcm_playback->status = E_START;
+	spin_unlock_irqrestore(&g_playback4_account_lock, flags);
 	/* ensure write pointer can be applied */
 	mdelay(1);
 
@@ -3211,12 +3324,15 @@ static int _mhal_alsa_pcm_playback4_get(int cmd, unsigned int *param)
 
 		case E_PCM_PLAYBACK_GET_BUFFER_CONSUMED_BYTES:
 		{
+			unsigned long flags;
 			int inused_bytes = 0;
 			int consumed_bytes = 0;
 
-			inused_bytes = _mhal_alsa_pcm_playback4_get_inused_lines() * _MAD_BYTES_IN_LINE;
+			spin_lock_irqsave(&g_playback4_account_lock, flags);
+			inused_bytes = _mhal_alsa_pcm_playback4_get_inused_lines_locked() * _MAD_BYTES_IN_LINE;
 			consumed_bytes = pcm_playback->written_size - inused_bytes;
 			pcm_playback->written_size = inused_bytes;
+			spin_unlock_irqrestore(&g_playback4_account_lock, flags);
 			*param = consumed_bytes;
 
 			/* report actual level to driver layer */
@@ -3240,7 +3356,7 @@ static int _mhal_alsa_pcm_playback4_get(int cmd, unsigned int *param)
 
 		case E_PCM_PLAYBACK_GET_DEVICE_USED:
 		{
-			if (g_shm_info == NULL) {
+			if (smp_load_acquire(&g_shm_info) == NULL) {
 				err = _mhal_alsa_get_share_mem();
 				if (err < 0)
 					break;
@@ -3302,13 +3418,25 @@ static int _mhal_alsa_pcm_playback4_set(int cmd, unsigned int *param)
 }
 
 /* Get PCM Playback4 buffer level */
-static int _mhal_alsa_pcm_playback4_get_inused_lines(void)
+static int _mhal_alsa_pcm_playback4_get_inused_lines_locked(void)
 {
 	int inused_lines = 0;
 
 	_mhal_alsa_write_mask_reg(0x2E26, 0x0008, 0x0008);
 	inused_lines = _mhal_alsa_read_reg(0x2E12);
 	_mhal_alsa_write_mask_reg(0x2E26, 0x0008, 0x0000);
+
+	return inused_lines;
+}
+
+static int _mhal_alsa_pcm_playback4_get_inused_lines(void)
+{
+	unsigned long flags;
+	int inused_lines;
+
+	spin_lock_irqsave(&g_playback4_account_lock, flags);
+	inused_lines = _mhal_alsa_pcm_playback4_get_inused_lines_locked();
+	spin_unlock_irqrestore(&g_playback4_account_lock, flags);
 
 	return inused_lines;
 }
@@ -3359,6 +3487,7 @@ static int _mhal_alsa_pcm_playback4_set_channel_mode(unsigned int channel_mode)
 /* Initiate PCM Playback7 */
 static int _mhal_alsa_pcm_playback7_init(void)
 {
+	unsigned long flags;
 	struct MStar_DMA_Reader_Struct *pcm_playback = &g_pcm_playback7;
 	ptrdiff_t audio_pcm_dmaRdr_base_pa = 0;
 	ptrdiff_t audio_pcm_dmaRdr_base_ba = 0;
@@ -3407,6 +3536,7 @@ static int _mhal_alsa_pcm_playback7_init(void)
 	//MAD_PRINT(KERN_INFO "PCM Playback7 buffer start address = 0x%08X\n", pcm_playback->buffer.addr);
 	//MAD_PRINT(KERN_INFO "PCM Playback7 buffer end address = 0x%08X\n", (pcm_playback->buffer.addr + pcm_playback->buffer.size));
 
+	spin_lock_irqsave(&g_playback7_account_lock, flags);
 	/* enable PCM playback7 engine */
 	_mhal_alsa_write_mask_reg(0x2D3E, 0x0010, 0x0010);
 	/* reset PCM playback7 engine */
@@ -3420,6 +3550,7 @@ static int _mhal_alsa_pcm_playback7_init(void)
 
 	/* reset written size */
 	pcm_playback->written_size = 0;
+	spin_unlock_irqrestore(&g_playback7_account_lock, flags);
 
 	/* clear PCM playback7 pcm buffer */
 	memset((void *)pcm_playback->buffer.addr, 0x00, pcm_playback->buffer.size);
@@ -3431,9 +3562,11 @@ static int _mhal_alsa_pcm_playback7_init(void)
 /* Exit PCM Playback7 */
 static int _mhal_alsa_pcm_playback7_exit(void)
 {
+	unsigned long flags;
 	struct MStar_DMA_Reader_Struct *pcm_playback = &g_pcm_playback7;
 	MAD_PRINT(KERN_INFO "Exit MStar PCM Playback7 engine\n");
 
+	spin_lock_irqsave(&g_playback7_account_lock, flags);
 	/* reset PCM playback7 engine */
 	_mhal_alsa_write_mask_reg(0x2D3E, 0x0001, 0x0001);
 	_mhal_alsa_write_mask_reg(0x2D3E, 0x0010, 0x0000);
@@ -3445,6 +3578,7 @@ static int _mhal_alsa_pcm_playback7_exit(void)
 
 	/* clear PCM playback7 write pointer */
 	_mhal_alsa_write_mask_reg(0x2D3C, 0xFFFF, 0x0000);
+	spin_unlock_irqrestore(&g_playback7_account_lock, flags);
 
 	if (g_pcm_dmaRdr7_base_va != 0) {
 		if (pcm_playback->buffer.addr) {
@@ -3471,9 +3605,11 @@ static int _mhal_alsa_pcm_playback7_exit(void)
 /* Start PCM Playback7 */
 static int _mhal_alsa_pcm_playback7_start(void)
 {
+	unsigned long flags;
 	struct MStar_DMA_Reader_Struct *pcm_playback = &g_pcm_playback7;
 	//MAD_PRINT(KERN_INFO "Start MStar PCM Playback7 engine\n");
 
+	spin_lock_irqsave(&g_playback7_account_lock, flags);
 	// set free run mode
 	if (pcm_playback->mmap_flag) {
 		_mhal_alsa_write_mask_reg(0x2D3E, 0x0004, 0x0004);
@@ -3481,6 +3617,7 @@ static int _mhal_alsa_pcm_playback7_start(void)
 
 	/* start PCM playback7 engine */
 	_mhal_alsa_write_mask_reg(0x2D3E, 0x0003, 0x0002);
+	spin_unlock_irqrestore(&g_playback7_account_lock, flags);
 
 	return 0;
 }
@@ -3488,9 +3625,11 @@ static int _mhal_alsa_pcm_playback7_start(void)
 /* Stop PCM Playback7 */
 static int _mhal_alsa_pcm_playback7_stop(void)
 {
+	unsigned long flags;
 	struct MStar_DMA_Reader_Struct *pcm_playback = &g_pcm_playback7;
 	//MAD_PRINT(KERN_INFO "Stop MStar PCM Playback7 engine\n");
 
+	spin_lock_irqsave(&g_playback7_account_lock, flags);
 	/* reset PCM playback7 engine */
 	_mhal_alsa_write_mask_reg(0x2D3E, 0x0001, 0x0001);
 
@@ -3507,6 +3646,7 @@ static int _mhal_alsa_pcm_playback7_stop(void)
 	pcm_playback->written_size = 0;
 
 	pcm_playback->status = E_STOP;
+	spin_unlock_irqrestore(&g_playback7_account_lock, flags);
 
 	return 0;
 }
@@ -3536,6 +3676,7 @@ static int _mhal_alsa_pcm_playback7_suspend(void)
 /* Write PCM to PCM Playback7 */
 static unsigned int _mhal_alsa_pcm_playback7_write(void *buffer, unsigned int bytes)
 {
+	unsigned long flags;
 	struct MStar_DMA_Reader_Struct *pcm_playback = &g_pcm_playback7;
 	unsigned char *buffer_tmp = (unsigned char *)buffer;
 	unsigned int w_ptr_offset = 0;
@@ -3583,11 +3724,13 @@ static unsigned int _mhal_alsa_pcm_playback7_write(void *buffer, unsigned int by
 	/* flush MIU */
 	Chip_Flush_Memory();
 
+	spin_lock_irqsave(&g_playback7_account_lock, flags);
 	/* update PCM playback7 write pointer */
 	w_ptr_offset = pcm_playback->buffer.w_ptr - pcm_playback->buffer.addr;
 	_mhal_alsa_write_mask_reg(0x2D3C, 0xFFFF, (w_ptr_offset / _MAD_BYTES_IN_LINE));
 	pcm_playback->written_size += (copy_size - pcm_playback->remain_size);
 	pcm_playback->status = E_START;
+	spin_unlock_irqrestore(&g_playback7_account_lock, flags);
 	/* ensure write pointer can be applied */
 	mdelay(1);
 
@@ -3682,11 +3825,13 @@ static int _mhal_alsa_pcm_playback7_get(int cmd, unsigned int *param)
 
 		case E_PCM_PLAYBACK_GET_BUFFER_CONSUMED_BYTES:
 		{
+			unsigned long flags;
 			int inused_bytes = 0;
 			int consumed_bytes = 0;
 
+			spin_lock_irqsave(&g_playback7_account_lock, flags);
 			if (pcm_playback->mmap_flag == 0) {
-				inused_bytes = _mhal_alsa_pcm_playback7_get_inused_lines() * _MAD_BYTES_IN_LINE;
+				inused_bytes = _mhal_alsa_pcm_playback7_get_inused_lines_locked() * _MAD_BYTES_IN_LINE;
 				consumed_bytes = pcm_playback->written_size - inused_bytes;
 				pcm_playback->written_size = inused_bytes;
 				*param = consumed_bytes;
@@ -3715,6 +3860,7 @@ static int _mhal_alsa_pcm_playback7_get(int cmd, unsigned int *param)
 
 				*param = consumed_bytes;
 			}
+			spin_unlock_irqrestore(&g_playback7_account_lock, flags);
 
 			break;
 		}
@@ -3733,7 +3879,7 @@ static int _mhal_alsa_pcm_playback7_get(int cmd, unsigned int *param)
 
 		case E_PCM_PLAYBACK_GET_DEVICE_USED:
 		{
-			if (g_shm_info == NULL) {
+			if (smp_load_acquire(&g_shm_info) == NULL) {
 				err = _mhal_alsa_get_share_mem();
 				if (err < 0)
 					break;
@@ -3795,13 +3941,25 @@ static int _mhal_alsa_pcm_playback7_set(int cmd, unsigned int *param)
 }
 
 /* Get PCM Playback7 buffer level */
-static int _mhal_alsa_pcm_playback7_get_inused_lines(void)
+static int _mhal_alsa_pcm_playback7_get_inused_lines_locked(void)
 {
 	int inused_lines = 0;
 
 	_mhal_alsa_write_mask_reg(0x2D3E, 0x0008, 0x0008);
 	inused_lines = _mhal_alsa_read_reg(0x2DE8);
 	_mhal_alsa_write_mask_reg(0x2D3E, 0x0008, 0x0000);
+
+	return inused_lines;
+}
+
+static int _mhal_alsa_pcm_playback7_get_inused_lines(void)
+{
+	unsigned long flags;
+	int inused_lines;
+
+	spin_lock_irqsave(&g_playback7_account_lock, flags);
+	inused_lines = _mhal_alsa_pcm_playback7_get_inused_lines_locked();
+	spin_unlock_irqrestore(&g_playback7_account_lock, flags);
 
 	return inused_lines;
 }
@@ -3851,6 +4009,7 @@ static int _mhal_alsa_pcm_playback7_set_channel_mode(unsigned int channel_mode)
 
 static int _mhal_alsa_pcm_playback7_mmap(struct vm_area_struct *vma)
 {
+	unsigned long flags;
 	struct MStar_DMA_Reader_Struct *pcm_playback = &g_pcm_playback7;
 	int ret = 0;
 
@@ -3860,7 +4019,9 @@ static int _mhal_alsa_pcm_playback7_mmap(struct vm_area_struct *vma)
              pcm_playback->str_mode_info.bus_addr >> PAGE_SHIFT,
                vma->vm_end - vma->vm_start, vma->vm_page_prot);
 
+	spin_lock_irqsave(&g_playback7_account_lock, flags);
 	pcm_playback->mmap_flag = 1;
+	spin_unlock_irqrestore(&g_playback7_account_lock, flags);
 
     return ret;
 }
@@ -4089,7 +4250,7 @@ static int _mhal_alsa_pcm_capture1_get(int cmd, unsigned int *param)
 
 		case E_PCM_CAPTURE_GET_DEVICE_USED:
 		{
-			if (g_shm_info == NULL) {
+			if (smp_load_acquire(&g_shm_info) == NULL) {
 				err = _mhal_alsa_get_share_mem();
 				if (err < 0)
 					break;
@@ -4461,7 +4622,7 @@ static int _mhal_alsa_pcm_capture2_get(int cmd, unsigned int *param)
 
 		case E_PCM_CAPTURE_GET_DEVICE_USED:
 		{
-			if (g_shm_info == NULL) {
+			if (smp_load_acquire(&g_shm_info) == NULL) {
 				err = _mhal_alsa_get_share_mem();
 				if (err < 0)
 					break;
@@ -4833,7 +4994,7 @@ static int _mhal_alsa_pcm_capture3_get(int cmd, unsigned int *param)
 
 		case E_PCM_CAPTURE_GET_DEVICE_USED:
 		{
-			if (g_shm_info == NULL) {
+			if (smp_load_acquire(&g_shm_info) == NULL) {
 				err = _mhal_alsa_get_share_mem();
 				if (err < 0)
 					break;
@@ -4991,6 +5152,7 @@ static int _mhal_alsa_dmic_capture_init(void)
 	ptrdiff_t audio_dmic_aec_capture_base_pa = 0;
 	ptrdiff_t audio_dmic_aec_capture_base_ba = 0;
 	ptrdiff_t audio_dmic_aec_capture_base_va = 0;
+	bool new_vdma_mapping = false;
 	unsigned int audio_dmic_capture_offset = _MAD_DMIC_CAPTURE_BASE_OFFSET;
 	unsigned int audio_dmic_aec_capture_offset = _MAD_DMIC_AEC_CAPTURE_BASE_OFFSET;
 	MAD_PRINT(KERN_INFO "Initiate MStar DMIC with AEC Capture engine\n");
@@ -5009,16 +5171,6 @@ static int _mhal_alsa_dmic_capture_init(void)
 			return -EFAULT;
 		}
 
-		/* convert Bus Address to Virtual Address */
-		dmic_aec_capture->buffer.size = _MAD_DMIC_CAPTURE_BUF_SIZE;
-		if (g_dmic_vdma_capture_base_va == 0) {
-			g_dmic_vdma_capture_base_va = (ptrdiff_t)ioremap_wc(audio_dmic_capture_base_ba, dmic_aec_capture->buffer.size);
-			if (g_dmic_vdma_capture_base_va == 0) {
-				MAD_PRINT(KERN_ERR "Error! fail to convert DMIC Capture Buffer Bus Address to Virtual Address\n");
-				return -ENOMEM;
-			}
-		}
-
 		audio_dmic_aec_capture_base_pa = (ptrdiff_t)_mhal_alsa_get_common_buffer_pa() + audio_dmic_aec_capture_offset;
 		audio_dmic_aec_capture_base_ba = _mhal_alsa_convert_pa_to_ba(audio_dmic_aec_capture_base_pa);
 
@@ -5028,11 +5180,27 @@ static int _mhal_alsa_dmic_capture_init(void)
 		}
 
 		/* convert Bus Address to Virtual Address */
+		dmic_aec_capture->buffer.size = _MAD_DMIC_CAPTURE_BUF_SIZE;
+		if (g_dmic_vdma_capture_base_va == 0) {
+			g_dmic_vdma_capture_base_va = (ptrdiff_t)ioremap_wc(audio_dmic_capture_base_ba, dmic_aec_capture->buffer.size);
+			if (g_dmic_vdma_capture_base_va == 0) {
+				MAD_PRINT(KERN_ERR "Error! fail to convert DMIC Capture Buffer Bus Address to Virtual Address\n");
+				return -ENOMEM;
+			}
+			new_vdma_mapping = true;
+		}
+
+
+		/* convert Bus Address to Virtual Address */
 		dmic_aec_capture->aec_buffer.size = _MAD_DMIC_AEC_CAPTURE_BUF_SIZE;
 		if (g_dmic_aec_capture_base_va == 0) {
 			g_dmic_aec_capture_base_va = (ptrdiff_t)ioremap_wc(audio_dmic_aec_capture_base_ba, dmic_aec_capture->aec_buffer.size);
 			if (g_dmic_aec_capture_base_va == 0) {
 				MAD_PRINT(KERN_ERR "Error! fail to convert DMIC AEC Capture Buffer Bus Address to Virtual Address\n");
+				if (new_vdma_mapping) {
+					iounmap((void *)g_dmic_vdma_capture_base_va);
+					g_dmic_vdma_capture_base_va = 0;
+				}
 				return -ENOMEM;
 			}
 		}

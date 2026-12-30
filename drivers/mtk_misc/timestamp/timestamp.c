@@ -77,12 +77,14 @@ int Timer1_GetMs(void)
 #endif 
 }
 #define MAX_SW_TIMESTAMP_SIZE   (1024)
+#define TAGSTRING_SIZE 256
 typedef struct _TIME_STAMP {
 	unsigned int u4TimeStamp;
 	unsigned char *szString;
     unsigned char * szComm;
 } TIME_STAMP_T;
 static unsigned int _u4TimeStampSize = 0;
+static unsigned int timestamp_generation;
 static TIME_STAMP_T _arTimeStamp[MAX_SW_TIMESTAMP_SIZE];
 TIME_STAMP_T *x_os_drv_get_timestampKernel(int *pu4Size)
 {
@@ -91,37 +93,44 @@ TIME_STAMP_T *x_os_drv_get_timestampKernel(int *pu4Size)
 }
 
 EXPORT_SYMBOL(x_os_drv_get_timestampKernel);
-/*
-static int show_boottime(char *buf, char **start, off_t offset,
-	                            int count, int *eof, void *data)
-*/
+
 static int show_boottime(struct seq_file *m, void *v)
 {
-	unsigned int i, u4Size;
-	//int l, len = 0;
-	//char *pos=buf;
-	TIME_STAMP_T *prTimeStamp;
-	unsigned int u4Val;
+	unsigned int i, size, generation;
 
-	u4Size = _u4TimeStampSize;
-	prTimeStamp = _arTimeStamp;
-    
-    
-	for (i = 0; i < u4Size; i++) {
-		u4Val = prTimeStamp[i].u4TimeStamp;
-        if(prTimeStamp[i].szComm)
-		{
-            seq_printf(m, "%6d.%03d s - %s\t%s\n",
-			    (int) (u4Val / 1000),
-			   (int) (u4Val % 1000), prTimeStamp[i].szString,prTimeStamp[i].szComm);
-        }
-        else
-        {
-            seq_printf(m, "%6d.%03d s - %s\n",
-			   (int) (u4Val / 1000),
-			   (int) (u4Val % 1000), prTimeStamp[i].szString);
-        }
-    }
+	spin_lock(&rtimestamp_lock);
+	size = _u4TimeStampSize;
+	generation = timestamp_generation;
+	spin_unlock(&rtimestamp_lock);
+
+	for (i = 0; i < size; i++) {
+		char text[TAGSTRING_SIZE], comm[TASK_COMM_LEN];
+		unsigned int stamp;
+		bool has_comm;
+
+		/* Reset can free both strings. Copy while holding the writer lock. */
+		spin_lock(&rtimestamp_lock);
+		if (timestamp_generation != generation ||
+		    i >= _u4TimeStampSize) {
+			spin_unlock(&rtimestamp_lock);
+			break;
+		}
+		stamp = _arTimeStamp[i].u4TimeStamp;
+		strscpy(text, (const char *)_arTimeStamp[i].szString, sizeof(text));
+		has_comm = _arTimeStamp[i].szComm != NULL;
+		if (has_comm)
+			strscpy(comm, (const char *)_arTimeStamp[i].szComm, sizeof(comm));
+		spin_unlock(&rtimestamp_lock);
+
+		if (has_comm)
+			seq_printf(m, "%6d.%03d s - %s\t%s\n",
+				   (int)(stamp / 1000), (int)(stamp % 1000),
+				   text, comm);
+		else
+			seq_printf(m, "%6d.%03d s - %s\n",
+				   (int)(stamp / 1000), (int)(stamp % 1000),
+				   text);
+	}
 	return 0;
 }
 
@@ -132,8 +141,8 @@ static int store_timestamp(struct file *file, const char *buffer,
 #endif
 			   size_t count, loff_t * pos)
 {
-#define TAGSTRING_SIZE 256
 	char *buf, *nbuf;
+	size_t written;
 	unsigned long len =
 		(count > TAGSTRING_SIZE - 1) ? TAGSTRING_SIZE - 1 : count;
 
@@ -148,14 +157,15 @@ static int store_timestamp(struct file *file, const char *buffer,
 		return -ENOMEM;
 	}
 
-	nbuf = kmalloc(strlen(current->comm) + 1, GFP_ATOMIC);
+	nbuf = kmalloc(TASK_COMM_LEN, GFP_ATOMIC);
 	if (!nbuf) {
 		pr_err("%s, %d, kmalloc fail\n", __func__, __LINE__);
 		kfree(buf);
 		return -ENOMEM;
 	}
 
-	strcpy(nbuf, current->comm);
+	memcpy(nbuf, current->comm, TASK_COMM_LEN - 1);
+	nbuf[TASK_COMM_LEN - 1] = 0;
 	if (copy_from_user(buf, buffer, len)) {
 		kfree(buf);
 		kfree(nbuf);
@@ -165,6 +175,7 @@ static int store_timestamp(struct file *file, const char *buffer,
 	buf[len] = 0;
 	if ((len > 0) && (buf[len - 1]== '\n'))
 		buf[len - 1] = 0x20;//replace newline with space
+	written = strnlen(buf, len);
 
 	spin_lock(&rtimestamp_lock);
 	if (_u4TimeStampSize >= MAX_SW_TIMESTAMP_SIZE) {
@@ -181,15 +192,13 @@ static int store_timestamp(struct file *file, const char *buffer,
 	_u4TimeStampSize++;
 	spin_unlock(&rtimestamp_lock);
 
-	return strnlen(buf, count);
+	return written;
 }
 
 void add_timestamp(char *buffer)
 {
 	char *buf, *nbuf;
-	unsigned long count = strlen(buffer);
-	unsigned long len =
-		(count > TAGSTRING_SIZE - 1) ? TAGSTRING_SIZE - 1 : count;
+	unsigned long len = strnlen(buffer, TAGSTRING_SIZE - 1);
 
 	if (in_interrupt()) {
 		pr_err("Don't use add_timestamp in ISR \n");
@@ -202,14 +211,15 @@ void add_timestamp(char *buffer)
 		return;
 	}
 
-	nbuf = kmalloc(strlen(current->comm) + 1, GFP_ATOMIC);
+	nbuf = kmalloc(TASK_COMM_LEN, GFP_ATOMIC);
 	if (!nbuf) {
 		pr_err("%s, %d, kmalloc fail\n", __func__, __LINE__);
 		kfree(buf);
 		return;
 	}
 
-	strcpy(nbuf, current->comm);
+	memcpy(nbuf, current->comm, TASK_COMM_LEN - 1);
+	nbuf[TASK_COMM_LEN - 1] = 0;
 	memcpy(buf, buffer, len);
 	buf[len] = 0;
 
@@ -253,6 +263,7 @@ void free_builtin_timestamp(void)
 			kfree(prTimeStamp[i].szComm);
 	}
 	_u4TimeStampSize = 0;
+	timestamp_generation++;
 	spin_unlock(&rtimestamp_lock);
 }
 

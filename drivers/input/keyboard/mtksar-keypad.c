@@ -29,6 +29,7 @@
 #include <linux/freezer.h>
 #include <linux/notifier.h>
 #include <linux/reboot.h>
+#include <linux/mutex.h>
 
 #if defined(CONFIG_MSTAR_PM)
 #include <include/mdrv_pm.h>
@@ -98,6 +99,8 @@ struct mtk_keypad {
     unsigned int  low_bound;
     unsigned int  high_bound;
     unsigned int  key_num;
+    unsigned int  key_capacity;
+    struct mutex map_lock;
     unsigned int  key_adc;
     unsigned int  prekey[SAR_CHANNEL_USED_MAX];
     unsigned int  pressed[SAR_CHANNEL_USED_MAX];
@@ -123,7 +126,7 @@ static unsigned volatile int keystored_t[SAR_CHANNEL_USED_MAX];
 static unsigned volatile char _uprelease[SAR_CHANNEL_USED_MAX];
 static unsigned volatile char _downtrig[SAR_CHANNEL_USED_MAX];
 static ktime_t _start_time[SAR_CHANNEL_USED_MAX];
-static uintptr_t ginputaddr[SAR_CHANNEL_USED_MAX];
+static struct input_dev *ginputaddr[SAR_CHANNEL_USED_MAX];
 static struct mtk_keypad *gkeypad;
 
 static void mtk_keypad_map(struct mtk_keypad *keypad)
@@ -205,9 +208,16 @@ static int t_keypad_thread(void* arg)
 
     while(1)
     {
-        wait_event_freezable(keypad_t->wait, _downtrig[keypad_t->ch_detected] == 1 );
+        if (wait_event_freezable(keypad_t->wait,
+                                 _downtrig[keypad_t->ch_detected] == 1))
+            continue;
         /*Reduce CPU Loading*/
         msleep(TASK_POLLING_TIMES);
+        mutex_lock(&keypad_t->map_lock);
+        if (!_downtrig[keypad_t->ch_detected]) {
+            mutex_unlock(&keypad_t->map_lock);
+            continue;
+        }
         ctrl_t = readl(keypad_t->base + SAR_CTRL);
         ctrl_t |= SAR_CTRL_LOAD_EN;
         writel(ctrl_t, keypad_t->base + SAR_CTRL);
@@ -251,8 +261,8 @@ static int t_keypad_thread(void* arg)
                 }
                 keypad_t->repeat_count ++;
             }
-            else if((adc_val_t > scanmap[(keypad_t->key_num)-1].keythresh_vol
-                             [keypad_t->ch_detected])&&(keypad_t->pressed[keypad_t->ch_detected]))
+            else if((keystored_t[keypad_t->ch_detected] == RELEASE_KEY) &&
+                    keypad_t->pressed[keypad_t->ch_detected])
             {
                 keypad_t->pressed[keypad_t->ch_detected] = 0;
                 keypad_t->repeat_count = 0;
@@ -283,6 +293,10 @@ static int t_keypad_thread(void* arg)
                 }
             }
         }
+        if (keystored_t[keypad_t->ch_detected] == RELEASE_KEY &&
+            !keypad_t->pressed[keypad_t->ch_detected])
+            _downtrig[keypad_t->ch_detected] = 0;
+        mutex_unlock(&keypad_t->map_lock);
     }
     return 0;
 }
@@ -292,46 +306,25 @@ static irqreturn_t mtk_keypad_irq_thread(int irq, void *dev_id)
 
     struct mtk_keypad *keypad = dev_id;
     unsigned int int_sts;
-    unsigned int int_ststmp;
-    unsigned int ctrl,adc_val,ch_offset;
-    unsigned int chanelcnt;
-    unsigned int row_state[SAR_CHANNEL_USED_MAX];
-    unsigned int keystored;
-    unsigned int keycount_timeout;
+    unsigned int ctrl, adc_val, ch_offset;
+    unsigned int channel = keypad->chanel;
 
-    chanelcnt = 0 ;
+    /* Only the channel owned by this input device may index its state. */
+    int_sts = readl(keypad->base + SAR_INT_STS);
+    if (!(int_sts & BIT(channel)))
+        return IRQ_NONE;
+
 #ifdef CONFIG_MSTAR_PM
     MDrv_PM_WakeIrqMask(0x00);
 #endif
-    ctrl = readl(keypad->base + SAR_CTRL);
-    ctrl |= SAR_CTRL_LOAD_EN;
-
-    int_sts = readl(keypad->base + SAR_INT_STS);
-    int_ststmp = int_sts;
-#if DBG_KEYPAD_INFO
-    printk("\033[45;37m  ""%s %x::   \033[0m\n",__FUNCTION__,int_ststmp);
-#endif
-    while(int_ststmp)
-    {
-        if((int_sts & (1 << chanelcnt)) == 0)
-        {
-            chanelcnt ++;
-            int_ststmp >>= 1;
-            continue;
-        }
-        int_ststmp >>= 1;
-        ch_offset = chanelcnt << 2;
-        writel(ctrl, keypad->base + SAR_CTRL);
-        adc_val = readl(keypad->base + SAR_ADC_CH + ch_offset);
-        writel(int_sts, keypad->base + SAR_INT_CLS);
-        keypad->ch_detected = chanelcnt;
-        /*Prevent AC Keypad debounce interrupt*/
-        if(adc_val < keypad->release_adc)
-        {
-            _downtrig[keypad->ch_detected] = 1;
-            wake_up(&keypad->wait);
-        }
-        chanelcnt = 0;
+    ctrl = readl(keypad->base + SAR_CTRL) | SAR_CTRL_LOAD_EN;
+    ch_offset = channel << 2;
+    writel(ctrl, keypad->base + SAR_CTRL);
+    adc_val = readl(keypad->base + SAR_ADC_CH + ch_offset);
+    writel(BIT(channel), keypad->base + SAR_INT_CLS);
+    if (adc_val < keypad->release_adc) {
+        _downtrig[channel] = 1;
+        wake_up(&keypad->wait);
     }
 #ifdef CONFIG_MSTAR_PM
     MDrv_PM_WakeIrqMask(0x02);
@@ -387,9 +380,11 @@ static int mtk_keypad_open(struct input_dev *input_dev)
 {
     struct mtk_keypad *keypad = input_get_drvdata(input_dev);
 
-    gkeypad = input_get_drvdata(input_dev);
-    mtk_keypad_start(keypad);
+    mutex_lock(&keypad->map_lock);
     mtk_keypad_map(keypad);
+    mtk_keypad_start(keypad);
+    gkeypad = keypad;
+    mutex_unlock(&keypad->map_lock);
 #ifdef CONFIG_MSTAR_PM
     MDrv_PM_WakeIrqMask(0x02);
 #endif
@@ -411,16 +406,11 @@ mtk_keypad_parse_dt(struct device *dev)
     struct device_node *np = dev->of_node, *key_np;
     uint32_t *keythreshold;
     uint32_t *keyscancode;
-    uint32_t keychanel;
-    uint32_t keynum;
-    uint32_t key_l;
-    uint32_t key_h;
-    uint32_t debouncetiming;
-    uint32_t rst_timing;
-    uint32_t  rst_key;
-    uint32_t releaseadc;
-
-    rst_timing = 0;
+    uint32_t keychanel, keynum, key_l, key_h;
+    uint32_t debouncetiming = DEFAULT_DEBOUNCE;
+    uint32_t rst_timing = 0, rst_key = 0;
+    uint32_t releaseadc = 0x3ff;
+    unsigned int count = 0;
 
     if (!np) {
         dev_err(dev, "missing device tree data\n");
@@ -433,11 +423,11 @@ mtk_keypad_parse_dt(struct device *dev)
         return ERR_PTR(-ENOMEM);
     }
 
-    of_property_read_u32(np, "mtk,keypad-chanel", &keychanel);
-    of_property_read_u32(np, "mtk,keypad-num", &keynum);
-
-    of_property_read_u32(np, "mtk,keypad-lowbd", &key_l);
-    of_property_read_u32(np, "mtk,keypad-upwbd", &key_h);
+    if (of_property_read_u32(np, "mtk,keypad-chanel", &keychanel) ||
+        of_property_read_u32(np, "mtk,keypad-num", &keynum) ||
+        of_property_read_u32(np, "mtk,keypad-lowbd", &key_l) ||
+        of_property_read_u32(np, "mtk,keypad-upwbd", &key_h))
+        return ERR_PTR(-EINVAL);
     of_property_read_u32(np, "mtk,keypad-debounce", &debouncetiming);
     of_property_read_u32(np, "mtk,rst-timeout", &rst_timing);
     of_property_read_u32(np, "mtk,rst-key", &rst_key);
@@ -453,7 +443,7 @@ mtk_keypad_parse_dt(struct device *dev)
     printk("\033[45;37m  ""%s[%x] ::   \033[0m\n",__FUNCTION__ ,key_h);
 #endif
 
-    if (keychanel > SAR_CH_MAX)
+    if (keychanel >= SAR_CHANNEL_USED_MAX)
     {
         dev_err(dev, "number of keychanel not specified\n");
         return ERR_PTR(-EINVAL);
@@ -489,11 +479,21 @@ mtk_keypad_parse_dt(struct device *dev)
 
     for_each_child_of_node(np, key_np) {
         u32 key_code, th_vol;
-        of_property_read_u32(key_np, "linux,code", &key_code);
-        of_property_read_u32(key_np, "keypad,threshold", &th_vol);
+        if (count >= keynum ||
+            of_property_read_u32(key_np, "linux,code", &key_code) ||
+            of_property_read_u32(key_np, "keypad,threshold", &th_vol) ||
+            key_code > KEY_MAX || th_vol >= releaseadc) {
+            of_node_put(key_np);
+            return ERR_PTR(-EINVAL);
+        }
+        count++;
         *keythreshold++ = th_vol;
         *keyscancode++ = key_code;
     }
+
+    if (count != keynum || key_l > key_h || key_h > 0x3ff ||
+        !releaseadc || releaseadc > 0x3ff)
+        return ERR_PTR(-EINVAL);
 
     pdata->wakeup = of_property_read_bool(np, "wakeup-source") ||
             /* legacy name */
@@ -537,6 +537,7 @@ static int keypad_reboot_notify(struct notifier_block* nb, unsigned long event, 
     SAR_RegCfg buf;
     unsigned char keynum_tmp;
 
+    mutex_lock(&keypad->map_lock);
     memset(&buf, 0, sizeof(SAR_RegCfg));
     buf.u8SARChID = keypad->chanel;
     buf.tSARChBnd.u8UpBnd = 0xFF;
@@ -566,12 +567,9 @@ static int keypad_reboot_notify(struct notifier_block* nb, unsigned long event, 
             break;
     }
 
+    mutex_unlock(&keypad->map_lock);
     return ret;
 }
-
-static struct notifier_block pm_reboot_notifier = {
-    .notifier_call = keypad_reboot_notify,
-};
 
 static int mtk_keypad_probe(struct platform_device *pdev)
 {
@@ -589,6 +587,10 @@ static int mtk_keypad_probe(struct platform_device *pdev)
         if (IS_ERR(pdata))
             return PTR_ERR(pdata);
     }
+
+    if (pdata->chanel >= SAR_CHANNEL_USED_MAX || !pdata->key_num ||
+        pdata->key_num > SAR_KEY_MAX || !pdata->sarkeycode || !pdata->threshold)
+        return -EINVAL;
 
     keypad = devm_kzalloc(&pdev->dev, sizeof(*keypad),GFP_KERNEL);
 
@@ -611,9 +613,12 @@ static int mtk_keypad_probe(struct platform_device *pdev)
     keypad->keycodes = pdata->sarkeycode;
     keypad->keythreshold = pdata->threshold;
     keypad->chanel = pdata->chanel;
+    keypad->ch_detected = pdata->chanel;
     keypad->low_bound = pdata->low_bound;
     keypad->high_bound = pdata->high_bound;
     keypad->key_num = pdata->key_num;
+    keypad->key_capacity = pdata->key_num;
+    mutex_init(&keypad->map_lock);
     keypad->no_autorepeat = pdata->no_autorepeat;
     keypad->debounce_time = pdata->debounce_time;
     keypad->release_adc = pdata->release_adc;
@@ -655,6 +660,7 @@ static int mtk_keypad_probe(struct platform_device *pdev)
     ginputaddr[keypad->chanel] = input_dev;
     _start_time[keypad->chanel] = 0;
     numkey[keypad->chanel] = pdata->key_num;
+    mtk_keypad_map(keypad);
     //input_set_capability(input_dev, EV_MSC, MSC_SCAN);
     for(keycnt=0;keycnt < keypad->key_num; keycnt++) {
         input_set_capability(input_dev, EV_KEY, (keypad->keycodes)[keycnt]);
@@ -692,14 +698,15 @@ static int mtk_keypad_probe(struct platform_device *pdev)
 
     /*patch for add_timer issue*/
     t_keypad_tsk = kthread_create(t_keypad_thread, keypad, "Keypad_Check");
-    kthread_bind(t_keypad_tsk, 0);
     if (IS_ERR(t_keypad_tsk)) {
             printk("create kthread for keypad observation fail\n");
                 error = PTR_ERR(t_keypad_tsk);
                 t_keypad_tsk = NULL;
                 goto err_handle;
-    }else
-    wake_up_process(t_keypad_tsk);
+    } else {
+        kthread_bind(t_keypad_tsk, 0);
+        wake_up_process(t_keypad_tsk);
+    }
     /*patch for add_timer issue*/
 
     if (pdev->dev.of_node) {
@@ -727,13 +734,33 @@ static int mtk_keypad_remove(struct platform_device *pdev)
 int mi_keypad_ini_fetch(struct mi_get_keypad_buf *ini_fetch)
 {
     unsigned char keynum_tmp;
-    MDrv_PM_WakeIrqMask(0x00);
-    if(!gkeypad)
-    {
-        printk("\033[45;37m  ""NULL gkeypad \033[0m\n");
+    if (!gkeypad || !ini_fetch)
         return 1;
+
+    /* The factory board supplies seven keys on its registered SAR1.
+     * Never change the IRQ channel or exceed the DT allocation.
+     */
+    if (ini_fetch->mi_ch != gkeypad->chanel ||
+        !ini_fetch->mi_keynum || ini_fetch->mi_keynum > gkeypad->key_capacity ||
+        ini_fetch->mi_LoBnd > ini_fetch->mi_UppBnd)
+        return 1;
+    for (keynum_tmp = 0; keynum_tmp < ini_fetch->mi_keynum; keynum_tmp++) {
+        if (ini_fetch->mi_Keycode[keynum_tmp] > KEY_MAX ||
+            ((unsigned int)ini_fetch->mi_Threshold[keynum_tmp] << 2) >=
+             gkeypad->release_adc)
+            return 1;
     }
-    gkeypad->chanel = ini_fetch->mi_ch;
+
+    mutex_lock(&gkeypad->map_lock);
+    MDrv_PM_WakeIrqMask(0x00);
+    if (gkeypad->pressed[gkeypad->chanel]) {
+        input_report_key(gkeypad->input_dev, gkeypad->prekey[gkeypad->chanel], 0);
+        input_sync(gkeypad->input_dev);
+        gkeypad->pressed[gkeypad->chanel] = 0;
+        gkeypad->prekey[gkeypad->chanel] = 0;
+        gkeypad->repeat_count = 0;
+        _uprelease[gkeypad->chanel] = 1;
+    }
     gkeypad->high_bound = (ini_fetch->mi_UppBnd);
     gkeypad->low_bound  = (ini_fetch->mi_LoBnd);
     gkeypad->high_bound = ((gkeypad->high_bound)<<2)|0x03;
@@ -756,10 +783,12 @@ int mi_keypad_ini_fetch(struct mi_get_keypad_buf *ini_fetch)
         input_set_capability(ginputaddr[ini_fetch->mi_ch], EV_KEY,(gkeypad->keycodes)[keynum_tmp]);
     }
 
-    mtk_keypad_start(gkeypad);
+    numkey[gkeypad->chanel] = gkeypad->key_num;
     mtk_keypad_map(gkeypad);
+    mtk_keypad_start(gkeypad);
 
     MDrv_PM_WakeIrqMask(0x02);
+    mutex_unlock(&gkeypad->map_lock);
     return 0;
 
 }
@@ -787,6 +816,7 @@ static int mtk_keypad_suspend(struct device *dev)
     if (input_dev->users)
         mtk_keypad_stop(keypad);
 
+    mutex_lock(&keypad->map_lock);
     memset(&buf, 0, sizeof(SAR_RegCfg));
     buf.u8SARChID = keypad->chanel;
     buf.tSARChBnd.u8UpBnd = 0xFF;
@@ -806,6 +836,7 @@ static int mtk_keypad_suspend(struct device *dev)
         MDrv_PM_Write_Key(PM_KEY_SAR1, (char *)&buf, sizeof(SAR_RegCfg));
     }
 
+    mutex_unlock(&keypad->map_lock);
     disable_irq(PM_SLEEP_INTERRUPT_NUM);
     mtk_keypad_toggle_wakeup(keypad, true);
 
@@ -824,8 +855,10 @@ static int mtk_keypad_resume(struct device *dev)
 
     mtk_keypad_toggle_wakeup(keypad, false);
 
-    mtk_keypad_start(keypad);
+    mutex_lock(&keypad->map_lock);
     mtk_keypad_map(keypad);
+    mtk_keypad_start(keypad);
+    mutex_unlock(&keypad->map_lock);
     enable_irq(PM_SLEEP_INTERRUPT_NUM);
 #ifdef CONFIG_MSTAR_PM
     MDrv_PM_WakeIrqMask(0x02);

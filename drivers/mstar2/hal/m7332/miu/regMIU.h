@@ -104,6 +104,7 @@
 #define REG_MIU_RQX_HPMASK(x)                   (0x48 + 0x20 * x)
 
 #define MIU_PROTECT_EN                          (MIU_PROTECT_BASE)
+#define MIU_PROTECT_INVERSE                     (MIU_PROTECT_BASE+0x04)
 #define MIU_PROTECT_DRAM_SIZE                   (MIU_PROTECT_BASE+0xC2UL)
 #define MIU_PROTECT_DDR_SIZE                    (MIU_REG_BASE + 0xD3)
 //#define MIU_PROTECT_DDR_SIZE_MASK             BITS_RANGE(11:8)

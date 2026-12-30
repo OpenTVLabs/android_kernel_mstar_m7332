@@ -675,7 +675,8 @@ static int __init mstar_fb_probe(struct platform_device *dev)
     else
     {
         printk("[Graphic Driver]parsing recovery buffer address error in bootargs\n");
-        return -ENOTTY;
+        retval = -ENOTTY;
+        goto err1;
     }
     retval = fb_alloc_cmap(&pinfo->cmap, 256, 0);
     if (retval < 0)

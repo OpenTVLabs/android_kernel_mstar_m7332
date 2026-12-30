@@ -2262,7 +2262,3 @@ bool dev_pm_smart_suspend_and_suspended(struct device *dev)
 		pm_runtime_status_suspended(dev);
 }
 
-#ifdef CONFIG_MSTAR_CHIP
-void __weak add_timestamp(char *buffer) {}
-EXPORT_SYMBOL(add_timestamp);
-#endif

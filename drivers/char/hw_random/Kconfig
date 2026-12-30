@@ -398,6 +398,16 @@ config HW_RANDOM_MTK
 
 	  If unsure, say Y.
 
+config HW_RANDOM_MTK_AES
+	tristate "MediaTek MT5870 TV AES RNG (experimental)"
+	depends on HW_RANDOM && MSTAR_CHIP && OF && HAS_IOMEM
+	default n
+	help
+	  Experimental support for the MT5870-family TV RNG described by the
+	  mediatek-aes,mt5870-rng device-tree binding. The driver has no
+	  validated entropy quality estimate; leave disabled unless evaluating
+	  the actual board in a controlled environment.
+
 config HW_RANDOM_S390
 	tristate "S390 True Random Number Generator support"
 	depends on S390

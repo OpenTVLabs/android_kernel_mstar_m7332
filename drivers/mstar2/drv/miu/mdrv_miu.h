@@ -648,6 +648,8 @@ MS_BOOL MDrv_MIU_Save(void);
 MS_BOOL MDrv_MIU_Restore(void);
 MS_BOOL MDrv_MIU_Kernel_GetProtectInfo(MS_U8 u8MiuDev, MIU_PortectInfo *pInfo);
 MS_BOOL MDrv_MIU_Slits(MS_U8 u8Blockx, MS_PHY u64SlitsStart, MS_PHY u65SlitsEnd, MS_BOOL bSetFlag);
+MS_BOOL MDrv_MIU_Set_ADCDMA_Protect(MS_PHY start_addr);
+void MDrv_MIU_Remove_ADCDMA_Protect(void);
 
 #ifndef CONFIG_MSTAR_UTOPIA2K_BUILTIN
 MS_BOOL MDrv_MIU_Dram_ReadSize(MS_U8 MiuID, MIU_DDR_SIZE *pDramSize);

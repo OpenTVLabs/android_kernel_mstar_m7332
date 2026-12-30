@@ -9,6 +9,8 @@
 #ifndef __SOUND_CORE_PCM_LOCAL_H
 #define __SOUND_CORE_PCM_LOCAL_H
 
+struct snd_pcm *snd_pcm_lookup_minor(unsigned int minor, int type);
+
 extern const struct snd_pcm_hw_constraint_list snd_pcm_known_rates;
 
 void snd_interval_mul(const struct snd_interval *a,

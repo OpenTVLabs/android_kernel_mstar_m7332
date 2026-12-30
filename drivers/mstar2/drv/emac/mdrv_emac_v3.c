@@ -4330,7 +4330,8 @@ static phys_addr_t MDev_EMAC_MemInit(struct net_device *dev)
     alloRAM_VA_BASE = (phys_addr_t *)ioremap_wc(alloRAM_PA_BASE, alloRAM_SIZE); //map buncing buffer from PA to VA
 
     EMAC_DBG("alloRAM_VA_BASE = 0x%zx alloRAM_PA_BASE= 0x%zx  alloRAM_SIZE= 0x%zx\n", (size_t)alloRAM_VA_BASE, (size_t)alloRAM_PA_BASE, (size_t)alloRAM_SIZE);
-    BUG_ON(!alloRAM_VA_BASE);
+    if (!alloRAM_VA_BASE)
+        return 0;
 
     memset((phys_addr_t *)alloRAM_VA_BASE,0x00UL,alloRAM_SIZE);
 
@@ -5113,8 +5114,13 @@ static int MDev_EMAC_init(struct platform_device *pdev)
     if(emac_dev)
         return -1;
 
+    np = pdev->dev.of_node;
+    if (!np) {
+        EMAC_DBG("fail to find node\n");
+        return -ENODEV;
+    }
+
     emac_dev = alloc_etherdev(sizeof(*LocPtr));
-    LocPtr = netdev_priv(emac_dev);
 
     if (emac_dev == NULL)
     {
@@ -5122,11 +5128,7 @@ static int MDev_EMAC_init(struct platform_device *pdev)
         return -ENOMEM;
     }
 
-    if (LocPtr == NULL)
-    {
-        EMAC_DBG("LocPtr fail\n");
-        return -ENOMEM;
-    }
+    LocPtr = netdev_priv(emac_dev);
 
 #ifdef RX_NAPI
     netif_napi_add(emac_dev, &LocPtr->napi_rx, MDev_EMAC_RX_napi_poll, RX_NAPI_WEIGHT);
@@ -5148,12 +5150,6 @@ static int MDev_EMAC_init(struct platform_device *pdev)
     emac_dev->base_addr     = (long) REG_ADDR_BASE;
     emac_dev->irq           = MAC_IRQ;
     emac_dev->netdev_ops    = &mstar_lan_netdev_ops;
-
-    np = pdev->dev.of_node;
-    if (!np) {
-        EMAC_DBG("fail to find node\n");
-        goto end;
-    }
 
 #ifdef CONFIG_EMAC_TR_PN_SWAP
     if (of_property_read_bool(np, "tr-pn-swap") == true) {
@@ -5230,7 +5226,6 @@ static int MDev_EMAC_init(struct platform_device *pdev)
 end:
     free_netdev(emac_dev);
     emac_dev = 0;
-    LocPtr->initstate = ETHERNET_TEST_INIT_FAIL;
     EMAC_DBG( KERN_ERR "Init EMAC error!\n" );
     return -1;
 }

@@ -1137,6 +1137,7 @@ MS_BOOL HAL_MIU_Kernel_Protect(
         HAL_MIU_ResetGroupID(u8MiuSel, u8Blockx, u32RegAddr, u32RegAddrG1, u32RegAddrIDenable, u32MiuProtectGroupSel, u32SelIdGroup);
     }
 
+    HAL_MIU_WriteRegBit(MIU_PROTECT_INVERSE, (1 << u8Blockx), DISABLE);
     // clear log
     HAL_MIU_Write2BytesBit(u32MiuProtectEn + REG_MIU_PROTECT_STATUS, TRUE, REG_MIU_PROTECT_LOG_CLR);
     HAL_MIU_Write2BytesBit(u32MiuProtectEn + REG_MIU_PROTECT_STATUS, FALSE, REG_MIU_PROTECT_LOG_CLR);
@@ -1189,6 +1190,9 @@ MS_BOOL HAL_MIU_Kernel_GetProtectInfo(MS_U8 u8MiuDev, MIU_PortectInfo *pInfo)
         if(u32SercureRangeNSIndex == 0x30 && u32SercureRangeLogErrorCode == 0x6 && ( (GET_HIT_CLIENT(ret) >> 4) == 0x5 || (GET_HIT_CLIENT(ret) >> 4) == 0x7 || (GET_HIT_CLIENT(ret) >> 4) == 0x8))
         {
             //do nothing but clean hit log
+        }
+        else if (hitblock == 0x7 && (GET_HIT_CLIENT(ret) == 0x7F))
+        {
         }
         else
         {
@@ -1244,7 +1248,8 @@ MS_BOOL HAL_MIU_Save(void)
     MS_U16 u16idx;
     MS_U16 u16idx1;
 
-   if(MIU_PROTECT_INFO == NULL)
+    HAL_MIU_Remove_ADCDMA_Protect();
+    if(MIU_PROTECT_INFO == NULL)
         MIU_PROTECT_INFO = (MIU_Protect_Info*)kmalloc( 1 * sizeof(MIU_Protect_Info), GFP_KERNEL);
 
     HAL_MIU_PM_Write4Byte(REG_PM_PROTECT_INFO_ADDR, virt_to_phys(MIU_PROTECT_INFO) );
@@ -1427,4 +1432,50 @@ MS_BOOL HAL_MIU_Enable_Hitkernelpanic(MS_U32 bEnablePanic)
 MS_U32 HAL_MIU_Get_Hitkernelpanic(void)
 {
     return miu_hit_panic;
+}
+
+MS_BOOL HAL_MIU_Set_ADCDMA_Protect(MS_PHY start_addr)
+{
+    MS_U32 dram_size = 0;
+
+    if((start_addr & ((1 << MIU_PAGE_SHIFT) -1)) != 0)
+    {
+        MIU_DEBUG_LOG(KERN_ERR, E_MIU_DBGLV_ERR, "Protected address should be aligned to 4KB\n");
+        return FALSE;
+    }
+
+    dram_size = (HAL_MIU_Read4Byte(MIU_PROTECT_DRAM_SIZE + 0x4) & 0x1FFFFF);
+    start_addr = (start_addr >> MIU_PAGE_SHIFT);
+    if(start_addr > dram_size)
+    {
+        MIU_DEBUG_LOG(KERN_ERR, E_MIU_DBGLV_ERR, "Start address is equal to or more than dram size\n");
+        return FALSE;
+    }
+
+//use block 7
+    HAL_MIU_Write4Byte(MIU_PROTECT7_START, (MS_U32)start_addr);
+    HAL_MIU_Write4Byte((MIU_PROTECT7_START + 0x4), (MS_U32)dram_size);
+//use group 1 ID 16
+    HAL_MIU_WriteByte((MIU_PROTECT0_GROUP1_ID0 + 0xF), 0x7F);
+    HAL_MIU_WriteRegBit(MIU_PROTECT7_ID_ENABLE + 0x1, (1 << 7), ENABLE);
+    HAL_MIU_WriteRegBit(MIU_PROTECT_GROUP_SEL, (1 << 7), ENABLE);
+//set inverse
+    HAL_MIU_WriteRegBit(MIU_PROTECT_INVERSE, (1 << 7), ENABLE);
+    HAL_MIU_WriteRegBit(MIU_PROTECT_EN, (1 << 7), ENABLE);
+
+    return TRUE;
+}
+
+void HAL_MIU_Remove_ADCDMA_Protect(void)
+{
+    if (((HAL_MIU_ReadByte(MIU_PROTECT_INVERSE) & (1 << 7)) > 0) &&
+        (HAL_MIU_ReadByte(MIU_PROTECT0_GROUP1_ID0 + 0xF) == 0x7F))
+    {
+        HAL_MIU_Write4Byte(MIU_PROTECT7_START, 0x0);
+        HAL_MIU_Write4Byte((MIU_PROTECT7_START + 0x4), 0x0);
+        HAL_MIU_WriteByte((MIU_PROTECT0_GROUP1_ID0 + 0xF), 0x0);
+        HAL_MIU_WriteRegBit(MIU_PROTECT7_ID_ENABLE + 0x1, (1 << 7), DISABLE);
+        HAL_MIU_WriteRegBit(MIU_PROTECT_INVERSE, (1 << 7), DISABLE);
+        HAL_MIU_WriteRegBit(MIU_PROTECT_EN, (1 << 7), DISABLE);
+    }
 }
