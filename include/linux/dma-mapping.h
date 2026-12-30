@@ -135,7 +135,9 @@ struct dma_map_ops {
 			enum dma_data_direction direction);
 	int (*mapping_error)(struct device *dev, dma_addr_t dma_addr);
 	int (*dma_supported)(struct device *dev, u64 mask);
+#if !defined(CONFIG_ARM) || !defined(CONFIG_ARCH_MSTAR)
 	int (*set_dma_mask)(struct device *dev, u64 mask);
+#endif
 	void *(*remap)(struct device *dev, void *cpu_addr, dma_addr_t handle,
 			size_t size, unsigned long attrs);
 	void (*unremap)(struct device *dev, void *remapped_address,
