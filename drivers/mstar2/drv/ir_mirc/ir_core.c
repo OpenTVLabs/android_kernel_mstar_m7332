@@ -398,6 +398,12 @@ static int MIRC_Data_Ctrl_Thread(void *data)
 
     while (!kthread_should_stop())
     {
+#ifdef CONFIG_MSTAR_FG95_IR_MOUSE
+        if (kthread_should_park()) {
+            kthread_parkme();
+            continue;
+        }
+#endif
         get_scancode = 0;
         spin_lock_irq(&raw->lock);
         retval = kfifo_len(&raw->kfifo);
@@ -406,7 +412,7 @@ static int MIRC_Data_Ctrl_Thread(void *data)
         {
             set_current_state(TASK_INTERRUPTIBLE);
 
-            if (kthread_should_stop())
+            if (kthread_should_stop() || kthread_should_park())
                 set_current_state(TASK_RUNNING);
             spin_unlock_irq(&raw->lock);
             schedule();
@@ -458,6 +464,10 @@ static int MIRC_Data_Ctrl_Thread(void *data)
                 eventtimeout = IR_FIRST_REPEAT_TIMEOUT;
             }
             _ulLastKeyPresentTime = MIRC_Get_System_Time();
+#ifdef CONFIG_MSTAR_FG95_IR_MOUSE
+            /* An expiring release must not release the next button press. */
+            del_timer_sync(&raw->timer_keyup);
+#endif
             if(raw->dev->filter_flag == 0)
             {
     #ifdef CONFIG_MIRC_INPUT_DEVICE
@@ -490,7 +500,8 @@ static int MIRC_Data_Ctrl_Thread(void *data)
                         if((raw->u8RepeatFlag == 0)|| (!raw->dev->keypressed ))// press the same fast
                         {
                             //if before timeout send keyup + keydown
-                            if (time_after_eq((raw->keyup_jiffies+msecs_to_jiffies(eventtimeout)),jiffies))
+                            if (IS_ENABLED(CONFIG_MSTAR_FG95_IR_MOUSE) ||
+                                time_after_eq((raw->keyup_jiffies+msecs_to_jiffies(eventtimeout)),jiffies))
                             {
                                 MIRC_Keyup(raw->dev);
                             }
@@ -499,6 +510,9 @@ static int MIRC_Data_Ctrl_Thread(void *data)
                         else
                         {
                             IRDBG_INFO("========= Repeat!\n");
+#ifdef CONFIG_MSTAR_FG95_IR_MOUSE
+                            fg95_mouse_repeat(raw->dev);
+#endif
                         }
                     }
                 }
@@ -507,13 +521,8 @@ static int MIRC_Data_Ctrl_Thread(void *data)
                 gettime(TIME_END,MIRC_DIFF_PROTOCOL);
             }
 
-            del_timer(&(raw->timer_keyup));
-            raw->timer_keyup.expires = jiffies + msecs_to_jiffies(eventtimeout);
             raw->keyup_jiffies = jiffies;
-#if LINUX_VERSION_CODE < KERNEL_VERSION(4,19,0)
-            raw->timer_keyup.data = (unsigned long)raw->dev;
-#endif
-            add_timer(&(raw->timer_keyup));
+            mod_timer(&raw->timer_keyup, jiffies + msecs_to_jiffies(eventtimeout));
 #else
             // for DFB polling read   /dev/ir
             if (down_trylock(&raw->dev->sem)==0)
@@ -613,14 +622,31 @@ out:
     return ret;
 }
 
+#ifdef CONFIG_MSTAR_FG95_IR_MOUSE
+void MIRC_InputSuspend(struct mstar_ir_dev *dev)
+{
+    kthread_park(dev->raw->thread);
+    del_timer_sync(&dev->raw->timer_keyup);
+    MIRC_Keyup(dev);
+    kfifo_reset_out(&dev->raw->kfifo);
+    dev->raw->prev_sc = (struct ir_scancode){ 0 };
+}
+
+void MIRC_InputResume(struct mstar_ir_dev *dev)
+{
+    kthread_unpark(dev->raw->thread);
+}
+#endif
+
 void MIRC_Data_Ctrl_DeInit(struct mstar_ir_dev *dev)
 {
     if (!dev || !dev->raw)
         return;
-#ifdef CONFIG_MIRC_INPUT_DEVICE
-    del_timer(&(dev->raw->timer_keyup));
-#endif
     kthread_stop(dev->raw->thread);
+#ifdef CONFIG_MIRC_INPUT_DEVICE
+    del_timer_sync(&dev->raw->timer_keyup);
+    MIRC_Keyup(dev);
+#endif
     kfifo_free(&dev->raw->kfifo);
     kfree(dev->raw);
     dev->raw = NULL;
@@ -980,6 +1006,13 @@ static void MIRC_Do_Keyup(struct mstar_ir_dev *dev, bool sync)
     if (!dev->keypressed)
         return;
 
+#ifdef CONFIG_MSTAR_FG95_IR_MOUSE
+    if (dev->mouse_key) {
+        fg95_mouse_keyup(dev);
+        dev->keypressed = false;
+        return;
+    }
+#endif
 #ifdef CONFIG_AMAZON_SILENT_OTA_BACKLIGHT
     toggle_backlight(dev->last_keycode);
 #endif
@@ -1007,18 +1040,25 @@ static void MIRC_Do_Keydown(struct mstar_ir_dev *dev, int scancode,u32 keycode)
         dev->last_scancode != scancode;
 
     if (new_event && dev->keypressed)
-        MIRC_Do_Keyup(dev, false);
-
-    input_event(dev->input_dev, EV_MSC, MSC_SCAN, scancode);
+        MIRC_Do_Keyup(dev, IS_ENABLED(CONFIG_MSTAR_FG95_IR_MOUSE));
 
     if (new_event && keycode != KEY_RESERVED) {
         /* Register a keypress */
         dev->keypressed = true;
         dev->last_scancode = scancode;
         dev->last_keycode = keycode;
-        input_report_key(dev->input_dev, keycode, 1);
+#ifdef CONFIG_MSTAR_FG95_IR_MOUSE
+        dev->mouse_key = fg95_mouse_keydown(dev, dev->raw->u8RepeatFlag);
+#endif
     }
 
+#ifdef CONFIG_MSTAR_FG95_IR_MOUSE
+    if (dev->mouse_key)
+        return;
+#endif
+    input_event(dev->input_dev, EV_MSC, MSC_SCAN, scancode);
+    if (new_event && keycode != KEY_RESERVED)
+        input_report_key(dev->input_dev, keycode, 1);
     input_sync(dev->input_dev);
 #if defined(CONFIG_MSTAR_PM) && LINUX_VERSION_CODE >= KERNEL_VERSION(4,9,32)
     mstar_cust_pwrkey_handler((irkeytype==IR_KEYTYPE_8)?dev->last_scancode&0xFF:dev->last_scancode&0xFFFF);

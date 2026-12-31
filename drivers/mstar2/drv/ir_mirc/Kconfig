@@ -23,6 +23,14 @@ config MIRC_INPUT_DEVICE
 	bool "IR Key send to input subsystem"
 	default y
 
+config MSTAR_FG95_IR_MOUSE
+	bool "FG95 remote mouse button and pointer"
+	depends on MSTAR_M7332 && MIRC_INPUT_DEVICE
+	help
+	  On the FG95, use the mouse key to switch the remote's directional
+	  pad and OK between normal navigation and a relative mouse.
+	  Normal navigation is selected at startup.
+
 config IR_DISABLE_REPEAT
 	bool "Disable IR repeat key"
 	default n

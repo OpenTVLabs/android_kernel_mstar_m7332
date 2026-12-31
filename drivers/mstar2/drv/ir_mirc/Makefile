@@ -31,6 +31,8 @@ mdrv-ir-objs	 += mstar_ir.o \
 					protocols/ir-beko-rc5-decoder.o \
 					protocols/ir-sharp-decoder.o
 
+mdrv-ir-$(CONFIG_MSTAR_FG95_IR_MOUSE) += fg95_mouse.o
+
 ifeq ($(CONFIG_IR_KEYMAP_MSTAR_NEC), y)
 mdrv-ir-objs +=	keymaps/keymap-mstar-tv.o
 endif

@@ -942,7 +942,7 @@ void mstar_ir_reinit(void)
                 ir_irq_enable = 1;
                 IRDBG_INFO("IR IRQ registartion OK!\n");
             }
-            ir_irq_sel = 1;
+            ir_irq_sel = ret < 0 ? 0xFF : 1;
 #endif
         }
     }
@@ -964,7 +964,7 @@ void mstar_ir_reinit(void)
                 ir_irq_enable = 1;
                 IRDBG_INFO("IR IRQ registartion OK!\n");
             }
-            ir_irq_sel = 0;
+            ir_irq_sel = ret < 0 ? 0xFF : 0;
         }
     }
     return ;
@@ -1034,6 +1034,7 @@ static void mstar_ir_init(int bResumeInit)
 
         if (ret < 0)
         {
+            ir_irq_sel = 0xFF;
             IRDBG_ERR("IR IRQ registartion ERROR!\n");
         }
 
@@ -1109,6 +1110,10 @@ int mstar_ir_register_device(struct platform_device *pdev)
     __clear_bit(BTN_TOUCH,dev->input_dev->keybit);// IR device without this case
 
     ret = input_register_device(dev->input_dev);
+#ifdef CONFIG_MSTAR_FG95_IR_MOUSE
+    if (!ret)
+        fg95_mouse_register(dev, &pdev->dev);
+#endif
 #endif
     //7. register IR Data ctrl
     ret = MIRC_Data_Ctrl_Init(dev);
@@ -1143,12 +1148,14 @@ int mstar_ir_unregister_device(void)
     if(NULL == dev)
         return -EINVAL;
     IRDBG_INFO("mstar_ir_unregister_device start \n");
+    MIRC_Data_Ctrl_DeInit(dev);
     kfifo_free(&dev->read_fifo);
 #ifdef CONFIG_MIRC_INPUT_DEVICE
+    ms_ir_dev = NULL;
     input_unregister_device(dev->input_dev);
     dev->input_dev = NULL;
 #endif
-    MIRC_Data_Ctrl_DeInit(dev);
+    IRDev.pIRDev = NULL;
     kfree(dev);
     return 0;
 }
@@ -2068,11 +2075,34 @@ static int mstar_ir_drv_probe(struct platform_device *pdev)
 
 static int mstar_ir_drv_remove(struct platform_device *pdev)
 {
+#ifndef CONFIG_MSTAR_FG95_IR_MOUSE
     if (!(pdev->name) || strcmp(pdev->name,"Mstar-ir")|| pdev->id!=0)
     {
         return -1;
     }
+#endif
     IR_PRINT("##### IR Driver Remove #####\n");
+#ifdef CONFIG_MSTAR_FG95_IR_MOUSE
+    device_remove_file(&pdev->dev, &dev_attr_IRTimeAnalysis);
+    device_remove_file(&pdev->dev, &dev_attr_ts_IREnable);
+    device_remove_file(&pdev->dev, &dev_attr_IRTimeout);
+    device_remove_file(&pdev->dev, &dev_attr_IRConfig);
+    device_remove_file(&pdev->dev, &dev_attr_IRWhiteBalance);
+    device_remove_file(&pdev->dev, &dev_attr_IREvent);
+    device_remove_file(&pdev->dev, &dev_attr_IREnable);
+    device_remove_file(&pdev->dev, &dev_attr_IRSpeed);
+    device_remove_file(&pdev->dev, &dev_attr_IRDebug);
+    device_remove_file(&pdev->dev, &dev_attr_IRProtocols);
+    if (ir_irq_sel == 0)
+        free_irq(INT_NUM_IR_ALL, &IRDev);
+#ifdef E_FIQEXPL_IR_INT_RC5_RC6
+    else if (ir_irq_sel == 1)
+        free_irq(E_FIQEXPL_IR_INT_RC5_RC6, &IRDev);
+#endif
+    ir_irq_sel = 0xFF;
+    ir_irq_enable = 0xFF;
+    ir_config_mode = IR_TYPE_MAX_MODE;
+#endif
     cdev_del(&IRDev.cDevice);
     unregister_chrdev_region(MKDEV(IRDev.s32IRMajor, IRDev.s32IRMinor), MOD_IR_DEVICE_COUNT);
     mstar_ir_unregister_device();
@@ -2092,6 +2122,9 @@ static int mstar_ir_drv_suspend(struct platform_device *dev, pm_message_t state)
             mstar_ir_enable(0);
             ir_config_mode = IR_TYPE_MAX_MODE;
         }
+#ifdef CONFIG_MSTAR_FG95_IR_MOUSE
+        MIRC_InputSuspend(pIRHandle->pIRDev);
+#endif
     }
     return 0;
 }
@@ -2103,6 +2136,9 @@ static int mstar_ir_drv_resume(struct platform_device *dev)
     if (pIRHandle && (pIRHandle->u32IRFlag&IRFLAG_HWINITED))
     {
         mstar_ir_init(1);
+#ifdef CONFIG_MSTAR_FG95_IR_MOUSE
+        MIRC_InputResume(pIRHandle->pIRDev);
+#endif
         if (pIRHandle->u32IRFlag & IRFLAG_IRENABLE)
         {
             mstar_ir_enable(1);

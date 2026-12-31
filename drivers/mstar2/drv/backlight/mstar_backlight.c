@@ -134,11 +134,17 @@ static int fg95_panel_read_duty(struct pwm_bl_data *pb, U32 *duty)
         return -EBUSY;
     if (MDrv_PWM_GetProperty(E_PWM_GetPeriod, E_PWM_CH0, &period) != E_PWM_OK ||
         MDrv_PWM_GetProperty(E_PWM_GetPolarity, E_PWM_CH0, &polarity) != E_PWM_OK ||
-        MDrv_PWM_GetProperty(E_PWM_GetDutyCycle, E_PWM_CH0, duty) != E_PWM_OK)
+        MDrv_PWM_GetProperty(E_PWM_GetDutyCycle, E_PWM_CH0, duty) != E_PWM_OK) {
+        dev_warn_ratelimited(pb->dev, "panel_brightness: PWM0 read failed\n");
         return -EIO;
+    }
     if (period != FG95_PWM_PERIOD || polarity ||
-        *duty < FG95_DUTY_MIN || *duty > FG95_DUTY_MAX)
+        *duty < FG95_DUTY_MIN || *duty > FG95_DUTY_MAX) {
+        dev_warn_ratelimited(pb->dev,
+            "panel_brightness: PWM0 rejected period=%u polarity=%u duty=%u (expected %u/0/%u-%u)\n",
+            period, polarity, *duty, FG95_PWM_PERIOD, FG95_DUTY_MIN, FG95_DUTY_MAX);
         return -ENODEV;
+    }
     return 0;
 }
 
@@ -150,9 +156,14 @@ static int fg95_panel_set_duty(struct pwm_bl_data *pb, U32 duty)
     if (ret || actual == duty)
         return ret;
     if (MDrv_PWM_DutyCycle(E_PWM_CH0, duty) != E_PWM_OK ||
-        MDrv_PWM_GetProperty(E_PWM_GetDutyCycle, E_PWM_CH0, &actual) != E_PWM_OK ||
-        actual != duty)
+        fg95_panel_read_duty(pb, &actual))
         return -EIO;
+    if (actual != duty) {
+        dev_warn_ratelimited(pb->dev,
+            "panel_brightness: PWM0 requested duty=%u read back duty=%u\n",
+            duty, actual);
+        return -EIO;
+    }
     return 0;
 }
 

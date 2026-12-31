@@ -151,6 +151,11 @@ struct mstar_ir_dev {
     struct kfifo_rec_ptr_1   read_fifo;         //for user space read
 #ifdef CONFIG_MIRC_INPUT_DEVICE
     struct input_dev         *input_dev;
+#ifdef CONFIG_MSTAR_FG95_IR_MOUSE
+    struct input_dev         *mouse;
+    bool                     mouse_mode;
+    bool                     mouse_key;
+#endif
     bool                     keypressed;
     u32                      last_keycode;
     u32                      last_scancode;
@@ -254,5 +259,13 @@ u32 MIRC_Get_Keycode(u32 keymapnum, u32 scancode);
 void MIRC_Map_UnRegister(struct key_map_list *map);
 void MIRC_Keyup(struct mstar_ir_dev *dev);
 void MIRC_Keydown(struct mstar_ir_dev *dev, int scancode);
+#ifdef CONFIG_MSTAR_FG95_IR_MOUSE
+void fg95_mouse_register(struct mstar_ir_dev *dev, struct device *parent);
+bool fg95_mouse_keydown(struct mstar_ir_dev *dev, bool repeat);
+void fg95_mouse_keyup(struct mstar_ir_dev *dev);
+void fg95_mouse_repeat(struct mstar_ir_dev *dev);
+void MIRC_InputSuspend(struct mstar_ir_dev *dev);
+void MIRC_InputResume(struct mstar_ir_dev *dev);
+#endif
 #endif
 #endif
