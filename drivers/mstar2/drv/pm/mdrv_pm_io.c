@@ -260,7 +260,13 @@ static struct platform_device Mstar_pm_device = {
 //-------------------------------------------------------------------------------------------------
 static int _MDrv_PM_Suspend_Prepare(struct device *dev)
 {
-    return (MDrv_PM_Suspend(E_PM_STATE_SUSPEND_PRE) != E_PM_OK);
+    /* A positive prepare result permits direct completion, not cancellation. */
+    if (MDrv_PM_Suspend(E_PM_STATE_SUSPEND_PRE) != E_PM_OK)
+    {
+        MDrv_PM_Resume(E_PM_STATE_RESUME_COMPLETE);
+        return -EIO;
+    }
+    return 0;
 }
 
 static int _MDrv_PM_Suspend_Noirq(struct device *dev)

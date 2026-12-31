@@ -412,7 +412,7 @@ static PM_Result _MDrv_PM_Copy_Bin(MDRV_COPY_TYPE eType, int size, void *src, vo
 {
     PM_Result eRet = E_PM_OK;
     struct file *fp = NULL;
-    mm_segment_t fs;
+    ssize_t bytes;
     loff_t pos = 0;
 
     switch (eType)
@@ -427,14 +427,15 @@ static PM_Result _MDrv_PM_Copy_Bin(MDRV_COPY_TYPE eType, int size, void *src, vo
             if (IS_ERR(fp))
             {
                 MDRV_PM_ERR("filp_open(%s) fail = %td.\n", (char *)src, (size_t)PTR_ERR(fp));
-                BUG_ON(1);
                 return E_PM_FAIL;
             }
-            fs = get_fs();
-            set_fs(KERNEL_DS);
-            vfs_read(fp, (char *)dst, size, &pos);
-            set_fs(fs);
+            bytes = kernel_read(fp, dst, size, &pos);
             filp_close(fp, NULL);
+            if (bytes != size)
+            {
+                MDRV_PM_ERR("PM firmware read: %zd of %d bytes.\n", bytes, size);
+                return E_PM_FAIL;
+            }
             break;
 
         case E_FROM_LOCAL_TO_DRAM:
@@ -458,7 +459,8 @@ static PM_Result _MDrv_PM_Store_Fw(void)
 {
     if (gPM_DramTemp == NULL)
     {
-        if ((gPM_DramTemp = vzalloc(gPM_DramSize)) == NULL)
+        phys_addr_t *fw = vzalloc(gPM_DramSize);
+        if (!fw)
         {
             MDRV_PM_ERR("Buffer vzalloc(0x%tX) fail.\n", (size_t)gPM_DramSize);
             return E_PM_FAIL;
@@ -466,10 +468,12 @@ static PM_Result _MDrv_PM_Store_Fw(void)
 
         if ((_MDrv_PM_Get_Path(gPM_Path) != E_PM_OK) ||
             (_MDrv_PM_Copy_Bin(E_FROM_PART_TO_LOCAL, (int)gPM_DramSize,
-                               (void *)gPM_Path, (void *)gPM_DramTemp) != E_PM_OK))
+                               (void *)gPM_Path, fw) != E_PM_OK))
         {
+            vfree(fw);
             return E_PM_FAIL;
         }
+        gPM_DramTemp = fw;
     }
     return E_PM_OK;
 }
@@ -478,7 +482,8 @@ static PM_Result _MDrv_RTPM_Store_Fw(void)
 {
     if (gRTPM_DramTemp == NULL)
     {
-        if ((gRTPM_DramTemp = vzalloc(gRTPM_DramSize)) == NULL)
+        phys_addr_t *fw = vzalloc(gRTPM_DramSize);
+        if (!fw)
         {
             MDRV_PM_ERR("Buffer vzalloc(0x%tX) fail.\n", (size_t)gRTPM_DramSize);
             return E_PM_FAIL;
@@ -486,10 +491,12 @@ static PM_Result _MDrv_RTPM_Store_Fw(void)
 
         if ((_MDrv_RTPM_Get_Path(gRTPM_Path) != E_PM_OK) ||
             (_MDrv_PM_Copy_Bin(E_FROM_PART_TO_LOCAL, (int)gRTPM_DramSize,
-                               (void *)gRTPM_Path, (void *)gRTPM_DramTemp) != E_PM_OK))
+                               (void *)gRTPM_Path, fw) != E_PM_OK))
         {
+            vfree(fw);
             return E_PM_FAIL;
         }
+        gRTPM_DramTemp = fw;
     }
     return E_PM_OK;
 }
@@ -682,6 +689,9 @@ static void _MDrv_PM_Flush_Config(void)
 
 static PM_Result _MDrv_PM_BringUp(void *fw_buf)
 {
+    if (!fw_buf || !gPM_DramVa)
+        return E_PM_FAIL;
+
     /* Disable RTPM. */
     MHal_PM_RunTimePM_Disable_PassWord();
 
@@ -1156,8 +1166,8 @@ PM_Result MDrv_PM_Suspend(PM_STATE eState)
             if (gRTPM_Enable == 1)
             {
                 _MDrv_RTPM_Mapping();
-                // Need to check (eRet &= XXX), but AN, MI not sync.
-                _MDrv_RTPM_Store_Fw();
+                if (!gRTPM_DramVa || _MDrv_RTPM_Store_Fw() != E_PM_OK)
+                    eRet = E_PM_FAIL;
             }
             break;
 
