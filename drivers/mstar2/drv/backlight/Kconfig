@@ -7,6 +7,14 @@ default n
 ---help---
 Enable backlight control in sysfs for Mstar platform
 
+config MSTAR_FG95_STATUS_LED
+bool "FG95 status LED with stock device tree"
+depends on MSTAR_M7332 && MSTAR_SYSFS_BACKLIGHT && MSTAR_GPIO
+help
+	  Enable the status LED on dedicated FG95 builds whose stock
+	  backlight node lacks mstar,fg95-status-led. The GPIO layout
+	  must still match. Leave disabled for multi-board kernels.
+
 config MSTAR_FG95_PANEL_BRIGHTNESS
 	bool "FG95 panel brightness on PWM0"
 	depends on MSTAR_M7332 && MSTAR_SYSFS_BACKLIGHT && MSTAR_GPIO && OF

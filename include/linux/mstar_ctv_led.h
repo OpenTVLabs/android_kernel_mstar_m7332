@@ -22,7 +22,8 @@ static inline bool mstar_ctv_led_selected(struct device_node *node)
 	    !IS_ENABLED(CONFIG_MSTAR_GPIO) || !node ||
 	    !of_device_is_available(node) ||
 	    !of_device_is_compatible(node, "backlight") ||
-	    !of_property_read_bool(node, "mstar,fg95-status-led") ||
+	    (!IS_ENABLED(CONFIG_MSTAR_FG95_STATUS_LED) &&
+	     !of_property_read_bool(node, "mstar,fg95-status-led")) ||
 	    of_property_read_bool(node, "led-pwm-control-support") ||
 	    of_property_read_u32(node, "led_gpio", &led) || led != MSTAR_CTV_LED_GPIO ||
 	    of_property_read_u32(node, "led_gpio_invert", &invert) || invert ||
