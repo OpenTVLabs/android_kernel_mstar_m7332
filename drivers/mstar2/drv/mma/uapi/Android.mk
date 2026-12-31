@@ -1,3 +1,4 @@
+ifdef TARGET_UTOPIA_LIBS_DIR
 LOCAL_PATH:= $(call my-dir)
 include $(CLEAR_VARS)
 
@@ -25,3 +26,4 @@ LOCAL_MODULE:= mma_test
 LOCAL_PROPRIETARY_MODULE := true
 
 include $(BUILD_EXECUTABLE)
+endif
